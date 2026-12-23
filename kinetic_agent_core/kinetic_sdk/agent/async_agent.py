@@ -1424,7 +1424,9 @@ class AsyncAgent(SharedAgentAttributes):
                     {"kind": kind, "error": redact_secrets(f"{type(exc).__name__}: {exc}")},
                 )
             except Exception:  # noqa: BLE001 - the emit path must not mask
-                pass
+                # A broken event bus cannot be reported through itself; log it
+                # so the failure is still visible in the process log.
+                logger.debug("Could not emit execution.feedback_failed", exc_info=True)
 
     async def _setup_task_execution(self, user_message: str | None) -> None:
         """Wire the optional task plan + journal for this run (opt-in)."""
