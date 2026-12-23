@@ -63,6 +63,11 @@ def format_tool_output(result: ToolResult) -> str:
         return str(payload)
 
 
+#: Default wall-clock budget for one autonomy stage. Autonomy is advisory, so
+#: it must never be able to stall the loop: an engine that exceeds this is
+#: abandoned and the run continues without a proposal.
+DEFAULT_AUTONOMY_TIMEOUT = 30.0
+
 #: Default ceiling on how much of a single tool result enters the history.
 #: ~50k chars is roughly 12k tokens: large enough for a real file read or test
 #: log, small enough that one runaway tool cannot blow the context window.

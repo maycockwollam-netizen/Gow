@@ -584,6 +584,21 @@ def test_autonomy_exception_is_fail_soft():
     assert a.autonomy_action is None
 
 
+def test_autonomy_timeout_has_a_bounded_default():
+    """A hung advisory engine must not be able to stall the loop by default."""
+    from kinetic_sdk.agent.agent import Agent
+    from kinetic_sdk.agent.async_agent import AsyncAgent
+    from kinetic_sdk.agent.orchestrator import DEFAULT_AUTONOMY_TIMEOUT
+    from kinetic_sdk.testing import MockLLMClient
+
+    assert DEFAULT_AUTONOMY_TIMEOUT > 0
+    llm = MockLLMClient([])
+    assert Agent(llm=llm).autonomy_timeout == DEFAULT_AUTONOMY_TIMEOUT
+    assert AsyncAgent(llm=llm).autonomy_timeout == DEFAULT_AUTONOMY_TIMEOUT
+    # Explicit opt-out still works.
+    assert Agent(llm=llm, autonomy_timeout=None).autonomy_timeout is None
+
+
 def test_autonomy_timeout_is_fail_soft():
     import threading
 

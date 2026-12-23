@@ -90,6 +90,7 @@ from kinetic_sdk.agent.memory_wiring import (
 )
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.orchestrator import (
+    DEFAULT_AUTONOMY_TIMEOUT,
     MAX_TOOL_OUTPUT_CHARS,
     accepts_idempotency_key,
     assistant_content,
@@ -374,7 +375,7 @@ class Agent:
         execution_feedback_limit: int = 200,
         multi_agent_participants: Iterable[Any] | None = None,
         autonomy_replan_limit: int = 3,
-        autonomy_timeout: float | None = None,
+        autonomy_timeout: float | None = DEFAULT_AUTONOMY_TIMEOUT,
     ) -> None:
         self.llm = llm
         #: Optional persistence backend. When set (and no explicit ``state``
