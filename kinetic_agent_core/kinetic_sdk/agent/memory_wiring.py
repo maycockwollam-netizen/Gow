@@ -26,7 +26,8 @@ Event = tuple[str, dict[str, Any]]
 
 def recall_memory(agent: "Agent | AsyncAgent", query: str) -> list[Event]:
     """Inject relevant memories as a user message before the real task."""
-    assert agent.memory is not None
+    if agent.memory is None:  # pragma: no cover - callers gate on memory
+        raise RuntimeError("memory wiring helper called without a configured memory")
     try:
         recalled = agent.memory.search(query, limit=agent.memory_recall_limit)
     except Exception as exc:  # noqa: BLE001 - fail-soft
@@ -43,7 +44,8 @@ def recall_memory(agent: "Agent | AsyncAgent", query: str) -> list[Event]:
 
 def store_memory(agent: "Agent | AsyncAgent", user_message: str, final_text: str) -> list[Event]:
     """Remember the completed Q/A pair; fail-soft like recall."""
-    assert agent.memory is not None
+    if agent.memory is None:  # pragma: no cover - callers gate on memory
+        raise RuntimeError("memory wiring helper called without a configured memory")
     try:
         entry = agent.memory.add(
             f"User: {user_message}\nAssistant: {final_text}",
@@ -77,7 +79,8 @@ def consolidate_memories(agent: "Agent | AsyncAgent") -> list[Event]:
 
 def clear_working_memory(agent: "Agent | AsyncAgent") -> list[Event]:
     """Remove run-local memories after a run without affecting other tiers."""
-    assert agent.memory is not None
+    if agent.memory is None:  # pragma: no cover - callers gate on memory
+        raise RuntimeError("memory wiring helper called without a configured memory")
     if agent._run_id is None:
         return []
     try:

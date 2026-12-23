@@ -1263,7 +1263,10 @@ class Agent:
             )
             final_answer: str | None = None
             if structured_call is not None:
-                assert output_schema is not None  # respond only exists for schema runs
+                if output_schema is None:  # pragma: no cover - respond implies a schema
+                    raise RuntimeError(
+                        "internal invariant: respond tool emitted without an output_schema"
+                    )
                 final_answer = json.dumps(structured_call.arguments)
                 # Every tool_use in the assistant message needs its tool_result
                 # for a replay-valid history; the respond call and any
@@ -1971,7 +1974,8 @@ class Agent:
         broken verifier cannot silently approve unverified answers. Set it to
         False to preserve the legacy fail-open behaviour (accept on error).
         """
-        assert self.answer_verifier is not None
+        if self.answer_verifier is None:  # pragma: no cover - caller guarantees it
+            raise RuntimeError("_verify_final_answer called without an answer_verifier")
         task = self._first_user_message() or "Continue the current task"
         try:
             verdict = self.answer_verifier.verify(task, answer, self.plan)
@@ -2191,7 +2195,8 @@ class Agent:
             if early is not None:
                 early_or_skip[i] = early
             else:
-                assert tool is not None
+                if tool is None:  # pragma: no cover - _prepare_call guarantees it
+                    raise RuntimeError("internal invariant: prepared call without a tool")
                 pending.append((i, call, tool, arguments))
 
         # Enforce thread_safe contract when parallel execution is enabled.
@@ -2357,7 +2362,8 @@ class Agent:
         tool, arguments, early = self._prepare_call(call)
         if early is not None:
             return early
-        assert tool is not None  # guaranteed by _prepare_call's contract
+        if tool is None:  # pragma: no cover - _prepare_call guarantees it
+            raise RuntimeError("internal invariant: prepared call without a tool")
         self._journal_tool_requested(call)
         result = self._run_tool(tool, arguments)
         result = self._retry_transient_tool(call, tool, arguments, result)

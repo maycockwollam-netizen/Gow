@@ -1118,7 +1118,10 @@ class AsyncAgent:
             )
             final_answer: str | None = None
             if structured_call is not None:
-                assert output_schema is not None  # respond only exists for schema runs
+                if output_schema is None:  # pragma: no cover - respond implies a schema
+                    raise RuntimeError(
+                        "internal invariant: respond tool emitted without an output_schema"
+                    )
                 final_answer = json.dumps(structured_call.arguments)
                 # Keep history replay-valid: every tool_use gets a tool_result.
                 self.state.add_tool_result(
@@ -1793,7 +1796,8 @@ class AsyncAgent:
 
     async def _verify_final_answer(self, answer: str) -> tuple[bool, str]:
         """Run the synchronous verifier in a worker thread, respecting verifier_fail_closed."""
-        assert self.answer_verifier is not None
+        if self.answer_verifier is None:  # pragma: no cover - caller guarantees it
+            raise RuntimeError("_verify_final_answer called without an answer_verifier")
         task = self._first_user_message() or "Continue the current task"
         try:
             verdict = await asyncio.to_thread(self.answer_verifier.verify, task, answer, self.plan)
@@ -2000,7 +2004,8 @@ class AsyncAgent:
             if early is not None:
                 early_or_skip[i] = early
             else:
-                assert tool is not None
+                if tool is None:  # pragma: no cover - _prepare_call guarantees it
+                    raise RuntimeError("internal invariant: prepared call without a tool")
                 pending.append((i, call, tool, arguments))
 
         # Enforce thread_safe contract when parallel execution is enabled.
@@ -2087,7 +2092,8 @@ class AsyncAgent:
         tool, arguments, early = await self._prepare_call(call)
         if early is not None:
             return early
-        assert tool is not None  # guaranteed by _prepare_call's contract
+        if tool is None:  # pragma: no cover - _prepare_call guarantees it
+            raise RuntimeError("internal invariant: prepared call without a tool")
         self._journal_tool_requested(call)
         try:
             result = await self._run_tool(tool, arguments)

@@ -169,6 +169,37 @@ def test_tool_output_cap_can_be_disabled():
     assert len(stored) >= 5_000
 
 
+def test_agent_package_has_no_runtime_asserts():
+    """`python -O` strips asserts, so internal invariants must raise instead."""
+    import ast
+    import pathlib
+
+    import kinetic_sdk.agent as agent_pkg
+
+    root = pathlib.Path(agent_pkg.__file__).parent
+    offenders = [
+        f"{path.relative_to(root)}:{node.lineno}"
+        for path in sorted(root.rglob("*.py"))
+        for node in ast.walk(ast.parse(path.read_text()))
+        if isinstance(node, ast.Assert)
+    ]
+    assert offenders == [], offenders
+
+
+def test_memory_wiring_without_memory_raises():
+    from kinetic_sdk.agent.memory_wiring import recall_memory
+
+    agent = Agent(llm=MockLLM([]))
+    with pytest.raises(RuntimeError, match="without a configured memory"):
+        recall_memory(agent, "q")
+
+
+def test_verify_final_answer_without_verifier_raises():
+    agent = Agent(llm=MockLLM([]))
+    with pytest.raises(RuntimeError, match="without an answer_verifier"):
+        agent._verify_final_answer("answer")
+
+
 def test_agent_emits_lifecycle_events():
     llm = MockLLM(
         [
