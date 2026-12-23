@@ -2093,8 +2093,11 @@ class AsyncAgent:
         """Run pre-execution gating for one call, sequentially.
 
         Steps 1-4 of :meth:`_execute_one`: BEFORE_TOOL_CALL hooks,
-        permission policy + audit, confirmation fallback, unknown-tool
-        check, and input schema validation. Returns ``(tool, arguments,
+        unknown-tool check, permission policy + audit, confirmation fallback,
+        and input schema validation. The unknown-tool check runs FIRST because
+        a name that is not in the registry cannot execute anything: reporting
+        it as a permission denial misleads the model and pollutes the security
+        audit log with denials for tools that do not exist. Returns ``(tool, arguments,
         None)`` when the call may execute, or ``(None, arguments,
         error_result)`` when it was short-circuited. Contains no concurrent
         work: safe to run for a whole batch before executions are fanned
@@ -2121,12 +2124,9 @@ class AsyncAgent:
                 ):
                     arguments = r.modified_context["tool_input"]
 
-        decision = self.permission_policy.check(call.name, arguments)
-        self.audit_logger.log_tool_call(call.name, arguments, decision, _utcnow())
-        if not decision.allowed:
-            return None, arguments, await self._deny_call(call, decision.reason, arguments)
-        # Unified enterprise security gate (P0) — deny-by-default, no
-        # confirmation UX on a hard authorization failure.
+        # Unified enterprise security gate (P0) runs before the registry
+        # lookup: it must record unknown *resources*, and a deny here is a hard
+        # authorization failure with no confirmation UX.
         auth = enforce_tool_security(self, call.name, arguments)
         if auth.configured and not auth.allowed:
             await self._emit(
@@ -2140,6 +2140,19 @@ class AsyncAgent:
             return None, arguments, await self._deny_call(
                 call, f"enterprise security denied: {auth.reason}", arguments
             )
+
+        # Registry lookup before the legacy permission policy: an unregistered
+        # name cannot run anything, and reporting it as a permission denial
+        # misleads the model and pollutes the security audit log.
+        tool = self._tools.get(call.name)
+        if tool is None:
+            logger.error("Unknown tool requested: %s", call.name)
+            return None, arguments, ToolResult(error=f"Unknown tool: {call.name}")
+
+        decision = self.permission_policy.check(call.name, arguments)
+        self.audit_logger.log_tool_call(call.name, arguments, decision, _utcnow())
+        if not decision.allowed:
+            return None, arguments, await self._deny_call(call, decision.reason, arguments)
         confirmation = await self._confirmation_status(call, arguments, decision)
         if decision.requires_confirmation and confirmation == "no_hook" and self.checkpoint_manager is not None:
             self._pending_confirmation = (call, dict(arguments), decision)
@@ -2153,10 +2166,6 @@ class AsyncAgent:
                 arguments,
             )
 
-        tool = self._tools.get(call.name)
-        if tool is None:
-            logger.error("Unknown tool requested: %s", call.name)
-            return None, arguments, ToolResult(error=f"Unknown tool: {call.name}")
         if self._circuit_is_open(tool):
             return None, arguments, ToolResult(
                 error=f"Circuit breaker open for tool {call.name!r}",

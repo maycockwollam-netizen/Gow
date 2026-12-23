@@ -145,6 +145,16 @@ async def test_unknown_tool_returns_error_to_model():
     assert "Unknown tool" in block["content"]
 
 
+async def test_unknown_tool_is_not_masked_by_permission_policy():
+    """Same invariant as sync: unknown name -> "Unknown tool", not a denial."""
+    llm = AsyncMockLLMClient([tool_response("c1", "ghost", {}), text_response("recovered")])
+    agent = make_agent(llm)  # default policy denies everything
+    assert await agent.run("hi") == "recovered"
+    block = agent.state.messages[2]["content"][0]
+    assert "Unknown tool" in block["content"]
+    assert "Permission denied" not in block["content"]
+
+
 async def test_tool_exception_becomes_error_result():
     async def boom(**params):
         raise RuntimeError("kaboom")

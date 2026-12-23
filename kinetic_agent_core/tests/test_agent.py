@@ -117,6 +117,17 @@ def test_agent_normal_completion_has_no_error():
     assert agent.last_result.error is None
 
 
+def test_unknown_tool_is_reported_as_unknown_not_as_permission_denied():
+    """A hallucinated tool name must not be masked by the deny-by-default policy."""
+    llm = MockLLM([tool_response("c1", "ghost", {}), text_response("recovered")])
+    agent = Agent(llm=llm, tools=[EchoTool()])  # default AllowListPolicy: deny-all
+    assert agent.run("hi") == "recovered"
+    block = agent.state.messages[2]["content"][0]
+    assert block["is_error"] is True
+    assert "Unknown tool" in block["content"]
+    assert "Permission denied" not in block["content"]
+
+
 def test_agent_emits_lifecycle_events():
     llm = MockLLM(
         [

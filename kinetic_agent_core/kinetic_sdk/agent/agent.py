@@ -2381,9 +2381,12 @@ class Agent:
     ) -> tuple[Tool | None, dict[str, Any], ToolResult | None]:
         """Run pre-execution gating for one call, on the CALLER's thread.
 
-        Steps 1-4 of :meth:`_execute_one`: BEFORE_TOOL_CALL hooks, permission
-        policy + audit, confirmation fallback, unknown-tool check, and input
-        schema validation. Returns ``(tool, arguments, None)`` when the call
+        Steps 1-4 of :meth:`_execute_one`: BEFORE_TOOL_CALL hooks, unknown-tool
+        check, permission policy + audit, confirmation fallback, and input
+        schema validation. The unknown-tool check runs FIRST because a name
+        that is not in the registry cannot execute anything: reporting it as a
+        permission denial misleads the model and pollutes the security audit
+        log with denials for tools that do not exist. Returns ``(tool, arguments, None)`` when the call
         may execute, or ``(None, arguments, error_result)`` when it was
         short-circuited. Pure of thread-unsafe work: safe to run for a whole
         batch before executions are fanned out to the pool.
@@ -2409,13 +2412,10 @@ class Agent:
                 ):
                     arguments = r.modified_context["tool_input"]
 
-        decision = self.permission_policy.check(call.name, arguments)
-        self.audit_logger.log_tool_call(call.name, arguments, decision, _utcnow())
-        if not decision.allowed:
-            return None, arguments, self._deny_call(call, decision.reason, arguments)
-        # Unified enterprise security gate (P0): the legacy permission policy
-        # AND any configured EnterpriseSecurity must BOTH allow the call.
-        # A deny here is a hard authorization failure — no confirmation UX.
+        # Unified enterprise security gate (P0) runs before the registry
+        # lookup: it must record unknown *resources* (a hallucinated tool name
+        # is an authorization event) and a deny here is a hard failure with no
+        # confirmation UX.
         auth = enforce_tool_security(self, call.name, arguments)
         if auth.configured and not auth.allowed:
             self._emit(
@@ -2429,6 +2429,20 @@ class Agent:
             return None, arguments, self._deny_call(
                 call, f"enterprise security denied: {auth.reason}", arguments
             )
+
+        # Registry lookup before the legacy permission policy: a name that is
+        # not registered cannot run anything, and reporting it as a permission
+        # denial misleads the model and fills the audit log with denials for
+        # tools that do not exist.
+        tool = self._tools.get(call.name)
+        if tool is None:
+            logger.error("Unknown tool requested: %s", call.name)
+            return None, arguments, ToolResult(error=f"Unknown tool: {call.name}")
+
+        decision = self.permission_policy.check(call.name, arguments)
+        self.audit_logger.log_tool_call(call.name, arguments, decision, _utcnow())
+        if not decision.allowed:
+            return None, arguments, self._deny_call(call, decision.reason, arguments)
         confirmation = self._confirmation_status(call, arguments, decision)
         if decision.requires_confirmation and confirmation == "no_hook" and self.checkpoint_manager is not None:
             self._pending_confirmation = (call, dict(arguments), decision)
@@ -2442,10 +2456,6 @@ class Agent:
                 arguments,
             )
 
-        tool = self._tools.get(call.name)
-        if tool is None:
-            logger.error("Unknown tool requested: %s", call.name)
-            return None, arguments, ToolResult(error=f"Unknown tool: {call.name}")
         if self._circuit_is_open(tool):
             return None, arguments, ToolResult(
                 error=f"Circuit breaker open for tool {call.name!r}",
