@@ -31,7 +31,7 @@ class EnvSecretProvider(SecretProvider):
     """Read secrets from process environment variables (``os.environ``).
 
     This is the default provider: it matches how the SDK's examples and the
-    classifier (``OPENHANDS_API_KEY``) already obtain credentials.
+    classifier (``KINETIC_CLASSIFIER_API_KEY``) already obtain credentials.
     """
 
     def get(self, key: str) -> str | None:

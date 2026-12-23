@@ -26,5 +26,25 @@ python bot_telegram.py
 
 Muốn thêm/sửa subagent thì chỉnh list `SUBAGENTS` trong `bot_telegram.py` (mỗi con là một `SubagentSpec`).
 
+## Cấu hình classifier FLASH/MAX (tùy chọn)
+
+`LiteLLMClassifier` / `AsyncLiteLLMClassifier` không hardcode endpoint hay model nào.
+Nếu không cấu hình, chúng không gọi mạng và luôn route task sang `MAX` (an toàn).
+Cấu hình qua tham số hoặc biến môi trường:
+
+```bash
+export KINETIC_CLASSIFIER_MODEL="openai/gpt-4o-mini"        # bắt buộc
+export KINETIC_CLASSIFIER_API_KEY="..."                     # bắt buộc
+export KINETIC_CLASSIFIER_API_BASE="https://..."            # tùy chọn
+```
+
+```python
+classifier = LiteLLMClassifier(
+    model="openai/gpt-4o-mini",
+    api_key=...,            # hoặc để None -> đọc KINETIC_CLASSIFIER_API_KEY
+    api_base=None,          # None -> endpoint mặc định của provider
+)
+```
+
 ## License
 MIT — giữ nguyên file `LICENSE` từ repo gốc.

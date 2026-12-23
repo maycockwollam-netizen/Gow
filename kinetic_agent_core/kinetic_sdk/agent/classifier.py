@@ -16,11 +16,18 @@ Two implementations ship:
   model name and ``api_base`` are resolved privately at construction time and
   never surface in logs, events, or the :class:`Classification` rationale - only
   the :attr:`TaskClassifier.alias` (``kinetic-classifier-v1``) is ever shown.
+
+No provider endpoint or model is baked into the SDK. ``LiteLLMClassifier``
+takes ``model`` / ``api_base`` / ``api_key`` explicitly or reads them from
+:data:`DEFAULT_MODEL_ENV`, :data:`DEFAULT_API_BASE_ENV` and
+:data:`DEFAULT_API_KEY_ENV`. When it is not configured it never makes a network
+call: every task routes to MAX via the deterministic fallback.
 """
 
 from __future__ import annotations
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from enum import Enum
@@ -31,6 +38,17 @@ from kinetic_sdk.secret.registry import SecretRegistry
 from kinetic_sdk.secret.value import SecretValue
 
 logger = logging.getLogger(__name__)
+
+#: Environment variable holding the classifier model string (e.g.
+#: ``"openai/gpt-4o-mini"``). Checked when ``model`` is not passed explicitly.
+DEFAULT_MODEL_ENV = "KINETIC_CLASSIFIER_MODEL"
+#: Environment variable holding the classifier ``api_base`` (OpenAI-compatible
+#: endpoint). Optional - leave unset to use the provider's default endpoint.
+DEFAULT_API_BASE_ENV = "KINETIC_CLASSIFIER_API_BASE"
+#: Environment variable holding the classifier API key.
+DEFAULT_API_KEY_ENV = "KINETIC_CLASSIFIER_API_KEY"
+#: Token budget for the classification call: one word is all that is needed.
+DEFAULT_MAX_TOKENS = 10
 
 
 class TaskComplexity(str, Enum):
@@ -112,12 +130,71 @@ class DefaultClassifier(TaskClassifier):
         )
 
 
+@dataclass(frozen=True)
+class ClassifierConfig:
+    """Resolved provider configuration for a model-backed classifier.
+
+    Attributes:
+        model: LiteLLM model string, or ``None`` when unset.
+        api_base: OpenAI-compatible base URL, or ``None`` to use the provider
+            default.
+        api_key: Wrapped API key, or ``None`` when no key could be resolved.
+    """
+
+    model: str | None = None
+    api_base: str | None = None
+    api_key: SecretValue | None = None
+
+    @property
+    def configured(self) -> bool:
+        """Whether a model and an API key are both available."""
+        return bool(self.model) and self.api_key is not None
+
+
+def resolve_config(
+    *,
+    model: str | None = None,
+    api_base: str | None = None,
+    api_key: str | SecretValue | None = None,
+    api_key_env: str | None = None,
+    secrets: SecretRegistry | None = None,
+) -> ClassifierConfig:
+    """Resolve classifier provider config, explicit arguments first.
+
+    Args:
+        model: Model string; falls back to :data:`DEFAULT_MODEL_ENV`.
+        api_base: Base URL; falls back to :data:`DEFAULT_API_BASE_ENV`.
+        api_key: Plain string or :class:`SecretValue`; when ``None`` the key is
+            resolved from ``secrets`` (default: environment only).
+        api_key_env: Environment variable name used for key resolution.
+            Defaults to :data:`DEFAULT_API_KEY_ENV`.
+        secrets: Optional registry used to resolve the key.
+
+    Returns:
+        A :class:`ClassifierConfig`; ``configured`` is ``False`` when no model
+        or no key is available, in which case callers must not make a network
+        call.
+    """
+    resolved_model = model or os.environ.get(DEFAULT_MODEL_ENV) or None
+    resolved_base = api_base or os.environ.get(DEFAULT_API_BASE_ENV) or None
+    if api_key is None:
+        registry = secrets if secrets is not None else SecretRegistry()
+        resolved_key = registry.resolve(api_key_env or DEFAULT_API_KEY_ENV, required=False)
+    elif isinstance(api_key, SecretValue):
+        resolved_key = api_key
+    else:
+        resolved_key = SecretValue(api_key)
+    return ClassifierConfig(
+        model=resolved_model, api_base=resolved_base, api_key=resolved_key
+    )
+
+
 class LiteLLMClassifier(TaskClassifier):
     """Model-backed classifier using a cheap LiteLLM-reachable model.
 
-    The underlying model (``openai/openhands/glm-5.2``) and ``api_base``
-    (``https://llm-proxy.app.all-hands.dev``) are the real provider config used
-    only when calling the API. They are NEVER logged, never put into events or
+    The provider model and ``api_base`` come from the constructor (or from
+    :data:`DEFAULT_MODEL_ENV` / :data:`DEFAULT_API_BASE_ENV`) and are used only
+    when calling the API. They are NEVER logged, never put into events or
     :class:`Classification` rationale, and never exposed through :attr:`model`
     publicly - the only name that surfaces anywhere outside the actual API call
     is :attr:`alias` (``kinetic-classifier-v1``).
@@ -133,60 +210,74 @@ class LiteLLMClassifier(TaskClassifier):
     to run a complex task in FLASH and skip needed steps.
     """
 
-    #: Real provider model string. Used only in the private API call path.
-    _MODEL = "openai/openhands/glm-5.2"
-    #: Real provider base URL. Used only in the private API call path.
-    _API_BASE = "https://llm-proxy.app.all-hands.dev"
-    #: Environment variable read for the API key.
-    _API_KEY_ENV = "OPENHANDS_API_KEY"
-    #: Small token budget: the model only needs to emit one word.
-    _MAX_TOKENS = 10
-
     def __init__(
         self,
         client: Any | None = None,
         api_key: str | SecretValue | None = None,
         summary: str | None = None,
         secrets: SecretRegistry | None = None,
+        *,
+        model: str | None = None,
+        api_base: str | None = None,
+        api_key_env: str | None = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> None:
         """Create the classifier.
 
         Args:
             client: Optional pre-built :class:`LiteLLMClient` (used by tests to
                 inject a mock). When omitted a real :class:`LiteLLMClient` is
-                built lazily from :attr:`_MODEL` / :attr:`_API_BASE` and the
-                ``api_key`` (resolved from ``secrets`` if not given).
+                built from the resolved config - but only if that config is
+                complete.
             api_key: API key for the classifier endpoint, as a plain string
                 (wrapped automatically, backward compatible) or a
                 :class:`SecretValue`. When ``None`` the key is resolved from
-                the ``secrets`` registry (default: the ``OPENHANDS_API_KEY``
-                environment variable). Never stored in a way that surfaces in
-                logs.
+                the ``secrets`` registry using ``api_key_env`` (default:
+                :data:`DEFAULT_API_KEY_ENV`).
             summary: Optional short summary of the existing conversation history
                 forwarded to the classifier for context. ``None`` disables it.
             secrets: Optional :class:`SecretRegistry` used to resolve the API
                 key when ``api_key`` is not given. Defaults to a registry that
                 reads environment variables.
+            model: LiteLLM model string. Falls back to :data:`DEFAULT_MODEL_ENV`.
+            api_base: OpenAI-compatible base URL. Falls back to
+                :data:`DEFAULT_API_BASE_ENV`.
+            api_key_env: Environment variable name for the key. Defaults to
+                :data:`DEFAULT_API_KEY_ENV`.
+            max_tokens: Token budget for the classification call.
+
+        When neither a ``client`` nor a complete config is available the
+        classifier makes no network call and always routes to MAX.
         """
         self._summary = summary
-        if api_key is None:
-            registry = secrets if secrets is not None else SecretRegistry()
-            self._api_key = registry.resolve(self._API_KEY_ENV, required=False)
-        elif isinstance(api_key, SecretValue):
-            self._api_key = api_key
-        else:
-            self._api_key = SecretValue(api_key)
+        self._max_tokens = max_tokens
+        self._config = resolve_config(
+            model=model,
+            api_base=api_base,
+            api_key=api_key,
+            api_key_env=api_key_env,
+            secrets=secrets,
+        )
         if client is not None:
             self._client = client
-        else:
+        elif self._config.configured:
             # Lazy import so importing this module never forces litellm.
             from kinetic_sdk.llm.client import LiteLLMClient
 
             self._client = LiteLLMClient(
-                model=self._MODEL,
-                api_key=self._api_key,
-                api_base=self._API_BASE,
-                max_tokens=self._MAX_TOKENS,
+                model=self._config.model,
+                api_key=self._config.api_key,
+                api_base=self._config.api_base,
+                max_tokens=self._max_tokens,
+            )
+        else:
+            self._client = None
+            logger.warning(
+                "%s is not configured: set %s and %s (or pass model/api_base/"
+                "api_key). Every task will be routed to MAX.",
+                self.alias,
+                DEFAULT_MODEL_ENV,
+                DEFAULT_API_KEY_ENV,
             )
 
     @property
@@ -196,9 +287,11 @@ class LiteLLMClassifier(TaskClassifier):
 
     def classify(self, task: str) -> Classification:
         """Classify *task*, falling back to COMPLEX on any failure."""
+        if self._client is None:
+            return self._fallback(reason="classifier_not_configured")
         prompt = self._build_prompt(task)
         try:
-            response = self._client.chat(messages=prompt, max_tokens=self._MAX_TOKENS)
+            response = self._client.chat(messages=prompt, max_tokens=self._max_tokens)
             answer = (response.content or "").strip().upper()
         except Exception as exc:  # noqa: BLE001 - safe-side fallback
             logger.warning(

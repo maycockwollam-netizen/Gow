@@ -15,9 +15,11 @@ from abc import ABC, abstractmethod
 from typing import Any
 
 from kinetic_sdk.agent.classifier import (
+    DEFAULT_MAX_TOKENS,
     Classification,
     LiteLLMClassifier,
     TaskComplexity,
+    resolve_config,
 )
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.secret.registry import SecretRegistry
@@ -67,7 +69,7 @@ class AsyncLiteLLMClassifier(AsyncTaskClassifier):
     """Async model-backed classifier using a cheap LiteLLM-reachable model.
 
     The async twin of
-    :class:`~kinetic_sdk.agent.classifier.LiteLLMClassifier`: same private
+    :class:`~kinetic_sdk.agent.classifier.LiteLLMClassifier`: same resolved
     provider config (never logged, never in events or rationale), same
     one-word SIMPLE/COMPLEX prompt, same COMPLEX fallback on any failure.
     The only difference is that the underlying client is an
@@ -75,21 +77,17 @@ class AsyncLiteLLMClassifier(AsyncTaskClassifier):
     awaited instead of called.
     """
 
-    #: Real provider model string. Used only in the private API call path.
-    _MODEL = LiteLLMClassifier._MODEL
-    #: Real provider base URL. Used only in the private API call path.
-    _API_BASE = LiteLLMClassifier._API_BASE
-    #: Environment variable read for the API key.
-    _API_KEY_ENV = LiteLLMClassifier._API_KEY_ENV
-    #: Small token budget: the model only needs to emit one word.
-    _MAX_TOKENS = LiteLLMClassifier._MAX_TOKENS
-
     def __init__(
         self,
         client: Any | None = None,
         api_key: str | SecretValue | None = None,
         summary: str | None = None,
         secrets: SecretRegistry | None = None,
+        *,
+        model: str | None = None,
+        api_base: str | None = None,
+        api_key_env: str | None = None,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
     ) -> None:
         """Create the async classifier.
 
@@ -98,33 +96,53 @@ class AsyncLiteLLMClassifier(AsyncTaskClassifier):
                 :class:`~kinetic_sdk.llm.client.AsyncLLMClient` (used by
                 tests to inject a mock). When omitted a real
                 :class:`~kinetic_sdk.llm.async_client.AsyncLiteLLMClient` is
-                built from the private provider config and the resolved key.
+                built from the resolved config - but only if that config is
+                complete.
             api_key: API key as a plain string (wrapped automatically) or a
                 :class:`SecretValue`. ``None`` resolves it from ``secrets``
-                (default: the ``OPENHANDS_API_KEY`` environment variable).
+                using ``api_key_env``.
             summary: Optional short summary of the conversation history
                 forwarded to the classifier for context.
             secrets: Optional :class:`SecretRegistry` for key resolution.
+            model: LiteLLM model string. Falls back to the
+                ``KINETIC_CLASSIFIER_MODEL`` environment variable.
+            api_base: OpenAI-compatible base URL. Falls back to
+                ``KINETIC_CLASSIFIER_API_BASE``.
+            api_key_env: Environment variable name for the key. Defaults to
+                ``KINETIC_CLASSIFIER_API_KEY``.
+            max_tokens: Token budget for the classification call.
+
+        When neither a ``client`` nor a complete config is available the
+        classifier makes no network call and always routes to MAX.
         """
         self._summary = summary
-        if api_key is None:
-            registry = secrets if secrets is not None else SecretRegistry()
-            self._api_key = registry.resolve(self._API_KEY_ENV, required=False)
-        elif isinstance(api_key, SecretValue):
-            self._api_key = api_key
-        else:
-            self._api_key = SecretValue(api_key)
+        self._max_tokens = max_tokens
+        self._config = resolve_config(
+            model=model,
+            api_base=api_base,
+            api_key=api_key,
+            api_key_env=api_key_env,
+            secrets=secrets,
+        )
         if client is not None:
             self._client = client
-        else:
+        elif self._config.configured:
             # Lazy import so importing this module never forces litellm.
             from kinetic_sdk.llm.async_client import AsyncLiteLLMClient
 
             self._client = AsyncLiteLLMClient(
-                model=self._MODEL,
-                api_key=self._api_key,
-                api_base=self._API_BASE,
-                max_tokens=self._MAX_TOKENS,
+                model=self._config.model,
+                api_key=self._config.api_key,
+                api_base=self._config.api_base,
+                max_tokens=self._max_tokens,
+            )
+        else:
+            self._client = None
+            logger.warning(
+                "%s is not configured: set KINETIC_CLASSIFIER_MODEL and "
+                "KINETIC_CLASSIFIER_API_KEY (or pass model/api_base/api_key). "
+                "Every task will be routed to MAX.",
+                self.alias,
             )
 
     @property
@@ -134,10 +152,12 @@ class AsyncLiteLLMClassifier(AsyncTaskClassifier):
 
     async def classify(self, task: str) -> Classification:
         """Classify *task*, falling back to COMPLEX on any failure."""
+        if self._client is None:
+            return self._fallback(reason="classifier_not_configured")
         prompt = self._build_prompt(task)
         try:
             response = await self._client.chat(
-                messages=prompt, max_tokens=self._MAX_TOKENS
+                messages=prompt, max_tokens=self._max_tokens
             )
             answer = (response.content or "").strip().upper()
         except Exception as exc:  # noqa: BLE001 - safe-side fallback
