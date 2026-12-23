@@ -45,6 +45,11 @@ from kinetic_sdk.agent.checkpoint_store import (
     CheckpointStore,
 )
 from kinetic_sdk.agent.classifier import DefaultClassifier, TaskClassifier
+from kinetic_sdk.agent.config import (
+    AgentConfig,
+    config_kwargs,
+    validate_agent_config,
+)
 from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
 from kinetic_sdk.agent.engine_integration import (
     AutonomyActionTaken,
@@ -383,6 +388,19 @@ class Agent:
         #: was passed) the saved conversation is resumed at construction, and
         #: the state is persisted after every turn — a crash mid-run loses at
         #: most the in-flight turn. Store failures are logged, never fatal.
+        validate_agent_config(
+            tool_timeout=tool_timeout,
+            max_tool_output_chars=max_tool_output_chars,
+            autonomy_timeout=autonomy_timeout,
+            max_transient_retries=max_transient_retries,
+            transient_retry_backoff_seconds=transient_retry_backoff_seconds,
+            consecutive_tool_error_guidance=consecutive_tool_error_guidance,
+            autonomy_replan_limit=autonomy_replan_limit,
+            execution_feedback_limit=execution_feedback_limit,
+            max_completion_retries=max_completion_retries,
+            max_verification_retries=max_verification_retries,
+        )
+
         self.state_store = state_store
         # NOTE: use ``is not None`` rather than truthiness because
         # ConversationState defines __len__ (an empty state is falsy but is
@@ -441,10 +459,6 @@ class Agent:
         if hooks is not None and hooks.event_bus is None:
             # Route hooks.error events through the agent's bus.
             hooks.event_bus = self.event_bus
-        if tool_timeout is not None and tool_timeout <= 0:
-            raise ValueError("tool_timeout must be positive")
-        if max_tool_output_chars is not None and max_tool_output_chars < 0:
-            raise ValueError("max_tool_output_chars must be >= 0 (0 disables the cap)")
         #: Per-call wall-clock limit for ``tool.execute``. ``None`` disables
         #: the guard (historical behaviour). On expiry the loop receives an
         #: error ToolResult and continues. Python cannot safely kill a running
@@ -544,12 +558,6 @@ class Agent:
         self.run_budget = run_budget
         #: Optional sliding-window repeated-tool-call guard. Disabled by default.
         self.stuck_detector = stuck_detector
-        if max_transient_retries < 0:
-            raise ValueError("max_transient_retries must be non-negative")
-        if transient_retry_backoff_seconds < 0:
-            raise ValueError("transient_retry_backoff_seconds must be non-negative")
-        if consecutive_tool_error_guidance < 0:
-            raise ValueError("consecutive_tool_error_guidance must be non-negative")
         #: Inject a strategy-change message after this many consecutive tool
         #: errors (0 disables the guidance).
         self.consecutive_tool_error_guidance = consecutive_tool_error_guidance
@@ -592,11 +600,7 @@ class Agent:
         self.autonomy_action: Any | None = None
         #: Bound on how many times Autonomy REPLAN proposals are honoured in one
         #: run — a replan loop can never spin forever against the run budget.
-        if autonomy_replan_limit < 0:
-            raise ValueError("autonomy_replan_limit must be >= 0")
         self.autonomy_replan_limit = autonomy_replan_limit
-        if autonomy_timeout is not None and autonomy_timeout <= 0:
-            raise ValueError("autonomy_timeout must be positive when set")
         self.autonomy_timeout = autonomy_timeout
         self._replan_used = 0
         self._replan_pending = False
@@ -628,8 +632,6 @@ class Agent:
         #: Bounded, structured execution-feedback store (auto-populated when
         #: ``execution_excellence`` is configured). Ring buffer — old entries
         #: drop off, memory stays bounded.
-        if execution_feedback_limit <= 0:
-            raise ValueError("execution_feedback_limit must be positive")
         self.execution_feedback_limit = execution_feedback_limit
         self._execution_feedback_store: Any = None
         feedback_store_for(self, execution_feedback_limit)
@@ -647,8 +649,6 @@ class Agent:
         #: Declarative completion rule consulted at final-answer time when a
         #: task plan is active (opt-in; ``None`` keeps the historical rule).
         self.completion_policy = completion_policy
-        if max_completion_retries < 0:
-            raise ValueError("max_completion_retries must be non-negative")
         self.max_completion_retries = max_completion_retries
         self._completion_retries_left = max_completion_retries
         #: Retries for tools explicitly declaring a transient failure.
@@ -658,8 +658,6 @@ class Agent:
         #: This state intentionally lives only for this Agent instance.
         self._circuit_breakers: dict[str, tuple[int, float | None]] = {}
         self._stop_reason: str | None = None
-        if max_verification_retries < 0:
-            raise ValueError("max_verification_retries must be non-negative")
         #: Optional explicit plan created before execution. Planning failures
         #: fail open: the ordinary tool loop remains available and observable.
         self.planner = planner
@@ -690,6 +688,21 @@ class Agent:
                 self.security.register_resource(name)
 
     # --- public API ---------------------------------------------------
+
+    @classmethod
+    def from_config(
+        cls,
+        llm: LLMClient,
+        config: AgentConfig | None = None,
+        **overrides: Any,
+    ) -> "Agent":
+        """Build an agent from an :class:`AgentConfig`.
+
+        Lets callers keep one configuration object instead of threading 50+
+        keyword arguments around. Explicit ``overrides`` win over the config.
+        ``Agent.from_config(llm)`` is equivalent to ``Agent(llm)``.
+        """
+        return cls(llm=llm, **{**config_kwargs(config), **overrides})
 
     def add_tool(self, tool: Tool) -> None:
         """Register an additional tool at runtime.
