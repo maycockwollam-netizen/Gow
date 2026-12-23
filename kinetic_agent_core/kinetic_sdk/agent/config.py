@@ -21,7 +21,7 @@ Explicit ``from_config`` overrides win over the config's values. The plain
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from kinetic_sdk.agent.budget import RunBudget
@@ -129,6 +129,21 @@ def config_kwargs(config: AgentConfig | None = None) -> dict[str, Any]:
     return {f.name: getattr(config, f.name) for f in fields(config)}
 
 
+def config_from_locals(scope: Mapping[str, Any]) -> AgentConfig:
+    """Build an :class:`AgentConfig` from a constructor's ``locals()``.
+
+    Every config field must be a constructor parameter of the same name, so a
+    missing key is a programming error and fails loudly instead of silently
+    defaulting.
+    """
+    missing = [f.name for f in fields(AgentConfig) if f.name not in scope]
+    if missing:  # pragma: no cover - guarded by the signature-drift test
+        raise RuntimeError(
+            "AgentConfig field(s) missing from the constructor: " + ", ".join(missing)
+        )
+    return AgentConfig(**{f.name: scope[f.name] for f in fields(AgentConfig)})
+
+
 def validate_agent_config(
     *,
     tool_timeout: float | None = None,
@@ -169,4 +184,9 @@ def validate_agent_config(
         raise ValueError("max_verification_retries must be non-negative")
 
 
-__all__ = ["AgentConfig", "config_kwargs", "validate_agent_config"]
+__all__ = [
+    "AgentConfig",
+    "config_from_locals",
+    "config_kwargs",
+    "validate_agent_config",
+]

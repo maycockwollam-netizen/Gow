@@ -51,6 +51,11 @@ from kinetic_sdk.agent.async_classifier import (
     AsyncDefaultClassifier,
     AsyncTaskClassifier,
 )
+from kinetic_sdk.agent.bootstrap import (
+    SharedAgentAttributes,
+    apply_shared_config,
+    register_tools,
+)
 from kinetic_sdk.agent.budget import RunBudget
 from kinetic_sdk.agent.checkpoint import (
     checkpoint_runtime_state,
@@ -62,16 +67,15 @@ from kinetic_sdk.agent.checkpoint_store import CheckpointRecord, CheckpointStore
 from kinetic_sdk.agent.classifier import TaskClassifier
 from kinetic_sdk.agent.config import (
     AgentConfig,
+    config_from_locals,
     config_kwargs,
     validate_agent_config,
 )
 from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
 from kinetic_sdk.agent.engine_integration import (
     AutonomyActionTaken,
-    build_security_context,
     consume_autonomy_decision,
     enforce_tool_security,
-    feedback_store_for,
     record_execution_feedback,
     run_autonomy_stage,
     run_multi_agent_stage,
@@ -111,14 +115,12 @@ from kinetic_sdk.agent.memory_wiring import (
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.orchestrator import (
     DEFAULT_AUTONOMY_TIMEOUT,
-    MAX_TOOL_OUTPUT_CHARS,
     accepts_idempotency_key,
     assistant_content,
     budget_check,
     first_user_message,
     format_tool_output,
     idempotency_key,
-    infer_context_limit,
     needs_idempotency_key,
     preview,
     system_prompt_append,
@@ -158,8 +160,6 @@ from kinetic_sdk.context import assemble_request, validate_state
 from kinetic_sdk.context.injection import InjectionGuard
 from kinetic_sdk.context.manager import (
     ContextManager,
-    SimpleTruncateContextManager,
-    SummarizingContextManager,
 )
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.conversation.store import ConversationStore
@@ -173,22 +173,20 @@ from kinetic_sdk.llm.client import (
     LLMResponse,
     ToolCall,
 )
-from kinetic_sdk.llm.usage import UsageAccumulator
 from kinetic_sdk.memory.consolidation import MemoryConsolidator
 from kinetic_sdk.memory.provider import MemoryProvider
 from kinetic_sdk.observability.logger import ObservabilityLogger
 from kinetic_sdk.replay.checkpoint import PendingConfirmationError
 from kinetic_sdk.replay.recorder import ReplayRecorder
-from kinetic_sdk.security.audit import AuditLogger, InMemoryAuditLogger
+from kinetic_sdk.security.audit import AuditLogger
 from kinetic_sdk.security.policy import (
-    AllowListPolicy,
     PermissionDecision,
     PermissionPolicy,
 )
 from kinetic_sdk.security.redact import redact_secrets
 from kinetic_sdk.tool.base import Tool, ToolFailureCategory, ToolResult
 from kinetic_sdk.tool.validation import validate_tool_input
-from kinetic_sdk.verify import VerificationEvidence, verification_schema
+from kinetic_sdk.verify import verification_schema
 
 logger = logging.getLogger(__name__)
 
@@ -226,7 +224,7 @@ class _SyncClassifierBridge(AsyncTaskClassifier):
         return await asyncio.to_thread(self.inner.classify, task)
 
 
-class AsyncAgent:
+class AsyncAgent(SharedAgentAttributes):
     """A tool-calling agent driven by an :class:`AsyncLLMClient`.
 
     Args mirror :class:`~kinetic_sdk.agent.agent.Agent` — see that class for
@@ -324,19 +322,6 @@ class AsyncAgent:
         autonomy_replan_limit: int = 3,
         autonomy_timeout: float | None = DEFAULT_AUTONOMY_TIMEOUT,
     ) -> None:
-        if isinstance(llm, AsyncLLMClient):
-            self.llm: AsyncLLMClient = llm
-        elif isinstance(llm, LLMClient):
-            self.llm = SyncToAsyncLLMClient(llm)
-        else:
-            raise TypeError(
-                "llm must be an AsyncLLMClient or LLMClient, "
-                f"got {type(llm).__name__}"
-            )
-        #: Optional persistence backend — same contract as the sync agent:
-        #: resumed at construction when no explicit ``state`` is given and
-        #: saved after every turn at replay-valid boundaries; store failures
-        #: are logged, never fatal.
         validate_agent_config(
             tool_timeout=tool_timeout,
             max_tool_output_chars=max_tool_output_chars,
@@ -349,244 +334,41 @@ class AsyncAgent:
             max_completion_retries=max_completion_retries,
             max_verification_retries=max_verification_retries,
         )
-
-        self.state_store = state_store
-        # NOTE: ``is not None``, not truthiness — ConversationState defines
-        # __len__, so an empty state is falsy but still valid.
-        if state is not None:
-            self.state = state
-        elif state_store is not None:
-            resumed = state_store.load()
-            self.state = resumed if resumed is not None else ConversationState()
+        if isinstance(llm, AsyncLLMClient):
+            self.llm: AsyncLLMClient = llm
+        elif isinstance(llm, LLMClient):
+            # Sync clients are bridged so an AsyncAgent can wrap any client.
+            self.llm = SyncToAsyncLLMClient(llm)
         else:
-            self.state = ConversationState()
-        self.event_bus = event_bus if event_bus is not None else EventBus()
-        #: Optional durable event recorder for offline replay debugging.
-        self.replay_recorder = replay_recorder
-        if replay_recorder is not None:
-            replay_recorder.attach(self.event_bus)
-        self.checkpoint_manager = checkpoint_manager
-        if classifier is None:
+            raise TypeError(
+                "llm must be an AsyncLLMClient or LLMClient, "
+                f"got {type(llm).__name__}"
+            )
+        cfg = config_from_locals(locals())
+        # Shared attribute derivation (single source of truth, ADR-0001).
+        apply_shared_config(self, cfg)
+        if cfg.classifier is None:
             self.classifier: AsyncTaskClassifier = AsyncDefaultClassifier()
-        elif isinstance(classifier, AsyncTaskClassifier):
-            self.classifier = classifier
-        elif isinstance(classifier, TaskClassifier):
-            self.classifier = _SyncClassifierBridge(classifier)
+        elif isinstance(cfg.classifier, AsyncTaskClassifier):
+            self.classifier = cfg.classifier
+        elif isinstance(cfg.classifier, TaskClassifier):
+            self.classifier = _SyncClassifierBridge(cfg.classifier)
         else:
             raise TypeError(
                 "classifier must be an AsyncTaskClassifier or TaskClassifier, "
-                f"got {type(classifier).__name__}"
+                f"got {type(cfg.classifier).__name__}"
             )
-        self.context_manager: ContextManager = (
-            context_manager if context_manager is not None else SimpleTruncateContextManager()
-        )
-        if isinstance(self.context_manager, SummarizingContextManager) and (
-            self.context_manager.event_bus is None
-        ):
-            # Route summarization-failure events through the agent's bus.
-            self.context_manager.event_bus = self.event_bus
-        if model_context_limit is not None:
-            self.model_context_limit = model_context_limit
-        else:
-            self.model_context_limit = infer_context_limit(
-                getattr(self.llm, "model", None)
-            )
-        self.validate_context = validate_context
-        self._context_integrity_failures = 0
-        self.permission_policy: PermissionPolicy = (
-            permission_policy if permission_policy is not None else AllowListPolicy()
-        )
-        self.audit_logger: AuditLogger = (
-            audit_logger if audit_logger is not None else InMemoryAuditLogger()
-        )
-        self.observability_logger = observability_logger
-        if observability_logger is not None:
-            # Attach at construction (not in run()) so run_started is caught.
-            observability_logger.attach(self.event_bus)
-        self.hooks = hooks
-        if hooks is not None and hooks.event_bus is None:
-            # Route hooks.error events through the agent's bus.
-            hooks.event_bus = self.event_bus
-        #: Per-call wall-clock limit for ``Tool.execute_async``. ``None``
-        #: disables the guard. On expiry the loop receives an error
-        #: ToolResult and continues; a native-async tool is cancelled for
-        #: real, a thread-bridged sync tool keeps running in the background.
-        self.tool_timeout = tool_timeout
-        #: Ceiling on how many characters of one tool result enter the history.
-        self.max_tool_output_chars: int = (
-            MAX_TOOL_OUTPUT_CHARS
-            if max_tool_output_chars is None
-            else max_tool_output_chars
-        )
-        #: When True, a batch of tool calls in one model turn is fanned out
-        #: with ``asyncio.gather`` instead of running strictly in order.
-        #: Gating (hooks, policy, confirmation, validation) still runs
-        #: sequentially BEFORE anything executes; results are finalized
-        #: (audit, AFTER hooks, state, events) in the model's original
-        #: order. OPT-IN: tools sharing mutable state are not sound under
-        #: concurrent execution.
-        self.parallel_tool_execution = parallel_tool_execution
-        #: Validate model-supplied arguments against each tool's declared
-        #: JSON schema before executing (see ``tool/validation.py``).
-        self.validate_tool_inputs = validate_tool_inputs
-        #: Bounds how many tool executions a parallel batch may start at once,
-        #: mirroring the sync agent's ``BoundedSemaphore``: beyond this many
-        #: concurrent calls the overflow gets an immediate "capacity
-        #: exhausted" error instead of unbounded fan-out.
-        self._tool_slots = threading.BoundedSemaphore(8)
-        #: Cooperative cancellation flag, set via :meth:`cancel` from any
-        #: task. Checked between iterations and between tool calls.
         self._cancel_event = asyncio.Event()
-        #: Re-entrancy guard: one run() at a time per instance (concurrent
-        #: runs on the same AsyncAgent are refused, mirroring the sync Agent).
         self._run_lock = asyncio.Lock()
+        # Bounded tool slots (threading.Semaphore: tool bodies may run in
+        # worker threads even in the async agent).
+        self._tool_slots = threading.BoundedSemaphore(8)
         self._pause_event = asyncio.Event()
+        # The gate starts OPEN: the loop may run until something clears it.
         self._pause_event.set()
         self._inbox: asyncio.Queue[str] = asyncio.Queue()
-        #: UUID of the in-flight (or most recent) :meth:`run`; ``None``
-        #: before the first run. Every event emitted during a run carries it.
-        self._run_id: str | None = None
-        self._resuming_checkpoint = False
-        self._pending_confirmation: tuple[ToolCall, dict[str, Any], PermissionDecision] | None = None
-        self._pending_remaining_calls: list[ToolCall] = []
-        # User override of the iteration cap. ``None`` => let routing pick
-        # per mode. Stored separately so an escalation can re-derive the cap.
-        self._max_iterations_override: int | None = max_iterations
-        self.max_iterations: int = max_iterations if max_iterations is not None else self.MODE_MAX_ITERATIONS[AgentMode.MAX]
-        self.mode: AgentMode = AgentMode.MAX
-        self.enable_extended_reasoning: bool = True
-        #: Once any run of this conversation classified MAX (or escalated to
-        #: it), later runs never route back to FLASH. Set on successful MAX
-        #: classification and on escalation - NOT on the exception fallback.
-        self._sticky_max: bool = False
-        #: Running LLM usage totals across all runs (per-run data is in the
-        #: ``llm.usage`` events; see ``llm/usage.py``).
-        self.usage = UsageAccumulator()
-        #: Parsed final answer of the last ``run(output_schema=...)`` (None
-        #: when no schema was requested or validation ultimately failed).
-        self.structured_output: Any = None
-        #: Parsed verification evidence from the last run when the agent
-        #: was required to prove it completed its work (same contract as the
-        #: sync agent).
-        self.verification_evidence: VerificationEvidence | None = None
-        #: Request-local flag: verification was enforced for THIS run.
         self._effective_verify: bool = False
-        #: Rich outcome of the most recent run (see
-        #: :class:`~kinetic_sdk.agent.result.AgentResult`); ``None`` before
-        #: the first run finishes — mirrors the sync Agent.
-        self.last_result: AgentResult | None = None
-        self._run_started: float | None = None
-        #: Optional long-term memory (recall before runs, store after).
-        self.memory = memory
-        self.memory_recall_limit = memory_recall_limit
-        #: Optional episodic->persistent summariser (see ``memory/``). When a
-        #: consolidator is given, a run folds episodic entries into one
-        #: persistent summary after storing its Q/A pair (emits
-        #: ``agent.memory_consolidated``).
-        self.memory_consolidator = memory_consolidator
-        #: When True (default), the LLM call immediately following a turn
-        #: whose tool batch failed gets a request-local reflection nudge in
-        #: its system prompt (never written into history).
-        self.reflection_on_error = reflection_on_error
-        self._pending_reflection = False
-        #: Request-local output schema active during a structured-output run
-        #: (set per-run, cleared on exit). Declared here so the type is stable.
-        self._active_output_schema: dict[str, Any] | None = None
-        #: Optional root-run cost guardrail — same contract as the sync
-        #: Agent: checked before every LLM call; exhaustion stops the run
-        #: gracefully with ``agent.budget_exceeded`` and an explanatory
-        #: final text. ``None`` (default) = unlimited.
-        self.run_budget = run_budget
-        self.stuck_detector = stuck_detector
-        self.max_transient_retries = max_transient_retries
-        self.transient_retry_backoff_seconds = transient_retry_backoff_seconds
-        self._circuit_breakers: dict[str, tuple[int, float | None]] = {}
-        self._stop_reason: str | None = None
-        self.planner = planner
-        self.answer_verifier = answer_verifier
-        self.max_verification_retries = max_verification_retries
-        #: When True (default), a verifier that raises is treated as a
-        #: rejection so it cannot silently approve unverified answers. Set to
-        #: False to fail open (accept on verifier error).
-        self.verifier_fail_closed = verifier_fail_closed
-        #: Verifying a run requires proof (changed files, commands, a passing
-        #: test result) in the final answer — mirrors the sync Agent.
-        self.verification_required: bool = verification_required
-        #: Inject a strategy-change message after this many consecutive tool
-        #: errors (0 disables the guidance) — mirrors the sync Agent.
-        self.consecutive_tool_error_guidance = consecutive_tool_error_guidance
-        self._consecutive_tool_errors = 0
-        self.plan: Plan | None = None
-        self.injection_guard: InjectionGuard | None = (
-            None if injection_guard is False else injection_guard if isinstance(injection_guard, InjectionGuard) else InjectionGuard()
-        )
-        #: Optional per-turn reasoning-effort policy (mirrors the sync agent).
-        self.effort_policy = effort_policy
-        #: Optional durable execution journal (see :mod:`journal`).
-        self.journal = journal
-        self._journal_recorder: JournalRecorder | None = None
-        #: Persistent crash-recovery checkpoint store (M2) + session/tool
-        #: registry wiring (mirrors the sync agent).
-        self.checkpoint_store = checkpoint_store
-        self.session_id = session_id
-        self.tool_execution_registry = tool_execution_registry
-        self.intelligence = intelligence
-        self.intelligence_result: Any | None = None
-        self._intelligence_brief = ""
-        #: Optional Execution Excellence orchestrator (PR #193), advisory.
-        self.execution_excellence = execution_excellence
-        self.exec_result: Any | None = None
-        self.autonomy = autonomy
-        self.autonomy_result: Any | None = None
-        self.autonomy_action: Any | None = None
-        self.autonomy_stopped = False
-        self.autonomy_replan_limit = autonomy_replan_limit
-        self.autonomy_timeout = autonomy_timeout
-        self._replan_used = 0
-        self._replan_pending = False
-        self.multi_agent = multi_agent
-        self.multi_agent_result: Any | None = None
-        self.multi_agent_participants: list[Any] | None = (
-            list(multi_agent_participants) if multi_agent_participants is not None else None
-        )
-        #: Unified enterprise security gate (P0) — same fail-closed contract as
-        #: the sync agent: when set, every tool call must pass BOTH the legacy
-        #: permission policy and the enterprise security gate.
-        self.security = security
-        self.security_require_tenant = security_require_tenant
-        self.security_require_known_resource = security_require_known_resource
-        self.security_require_known_principal = security_require_known_principal
-        self.agent_id = agent_id
-        self.security_context = security_context
-        if agent_principal is not None and security_context is None:
-            self.security_context = build_security_context(
-                agent_principal, correlation_id=self.agent_id or session_id
-            )
-        if security is not None and self.security_context is None:
-            self.security_context = None  # no identity => deny-all (safe default)
-        self.execution_feedback_limit = execution_feedback_limit
-        self._execution_feedback_store: Any = None
-        feedback_store_for(self, execution_feedback_limit)
-        self._restored_plan: TaskPlan | None = None
-        self._tool_attempts: dict[str, int] = {}
-        #: Optional explicit task planner (see :mod:`task`).
-        self.task_planner = task_planner
-        self.task_plan: TaskPlan | None = None
-        self.replanning_policy = replanning_policy
-        self.completion_policy = completion_policy
-        self.max_completion_retries = max_completion_retries
-        self._completion_retries_left = max_completion_retries
-
-        tool_list = list(tools or [])
-        self._tools: dict[str, Tool] = {}
-        for tool in tool_list:
-            tool = self._adopt_delegate(tool)
-            if tool.name in self._tools:
-                raise ValueError(f"Duplicate tool name: {tool.name!r}")
-            self._tools[tool.name] = tool
-        if self.security is not None and self.security_require_known_resource:
-            for name in self._tools:
-                self.security.register_resource(name)
+        register_tools(self, cfg.tools, adopt=self._adopt_delegate)
 
     # --- public API ---------------------------------------------------
 

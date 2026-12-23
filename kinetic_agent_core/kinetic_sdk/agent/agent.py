@@ -33,6 +33,11 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Iterable, Literal
 
+from kinetic_sdk.agent.bootstrap import (
+    SharedAgentAttributes,
+    apply_shared_config,
+    register_tools,
+)
 from kinetic_sdk.agent.budget import RunBudget
 from kinetic_sdk.agent.checkpoint import (
     checkpoint_runtime_state,
@@ -47,16 +52,15 @@ from kinetic_sdk.agent.checkpoint_store import (
 from kinetic_sdk.agent.classifier import DefaultClassifier, TaskClassifier
 from kinetic_sdk.agent.config import (
     AgentConfig,
+    config_from_locals,
     config_kwargs,
     validate_agent_config,
 )
 from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
 from kinetic_sdk.agent.engine_integration import (
     AutonomyActionTaken,
-    build_security_context,
     consume_autonomy_decision,
     enforce_tool_security,
-    feedback_store_for,
     record_execution_feedback,
     run_autonomy_stage,
     run_multi_agent_stage,
@@ -96,14 +100,12 @@ from kinetic_sdk.agent.memory_wiring import (
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.orchestrator import (
     DEFAULT_AUTONOMY_TIMEOUT,
-    MAX_TOOL_OUTPUT_CHARS,
     accepts_idempotency_key,
     assistant_content,
     budget_check,
     first_user_message,
     format_tool_output,
     idempotency_key,
-    infer_context_limit,
     needs_idempotency_key,
     preview,
     system_prompt_append,
@@ -147,8 +149,6 @@ from kinetic_sdk.context import (
 from kinetic_sdk.context.injection import InjectionGuard
 from kinetic_sdk.context.manager import (
     ContextManager,
-    SimpleTruncateContextManager,
-    SummarizingContextManager,
 )
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.conversation.store import ConversationStore
@@ -156,22 +156,20 @@ from kinetic_sdk.event.bus import Event, EventBus
 from kinetic_sdk.hooks.base import HookContext, HookPoint, HookResult
 from kinetic_sdk.hooks.registry import HookRegistry
 from kinetic_sdk.llm.client import LLMClient, LLMResponse, ToolCall
-from kinetic_sdk.llm.usage import UsageAccumulator
 from kinetic_sdk.memory.consolidation import MemoryConsolidator
 from kinetic_sdk.memory.provider import MemoryProvider
 from kinetic_sdk.observability.logger import ObservabilityLogger
 from kinetic_sdk.replay.checkpoint import PendingConfirmationError
 from kinetic_sdk.replay.recorder import ReplayRecorder
-from kinetic_sdk.security.audit import AuditLogger, InMemoryAuditLogger
+from kinetic_sdk.security.audit import AuditLogger
 from kinetic_sdk.security.policy import (
-    AllowListPolicy,
     PermissionDecision,
     PermissionPolicy,
 )
 from kinetic_sdk.security.redact import redact_secrets
 from kinetic_sdk.tool.base import Tool, ToolFailureCategory, ToolResult
 from kinetic_sdk.tool.validation import validate_tool_input
-from kinetic_sdk.verify import VerificationEvidence, verification_schema
+from kinetic_sdk.verify import verification_schema
 
 logger = logging.getLogger(__name__)
 
@@ -209,7 +207,7 @@ class AnswerNotVerifiedError(RuntimeError):
         self.feedback = feedback
 
 
-class Agent:
+class Agent(SharedAgentAttributes):
     """A tool-calling agent bound to one LLM and a set of tools.
 
     Args:
@@ -383,11 +381,6 @@ class Agent:
         autonomy_replan_limit: int = 3,
         autonomy_timeout: float | None = DEFAULT_AUTONOMY_TIMEOUT,
     ) -> None:
-        self.llm = llm
-        #: Optional persistence backend. When set (and no explicit ``state``
-        #: was passed) the saved conversation is resumed at construction, and
-        #: the state is persisted after every turn — a crash mid-run loses at
-        #: most the in-flight turn. Store failures are logged, never fatal.
         validate_agent_config(
             tool_timeout=tool_timeout,
             max_tool_output_chars=max_tool_output_chars,
@@ -400,292 +393,22 @@ class Agent:
             max_completion_retries=max_completion_retries,
             max_verification_retries=max_verification_retries,
         )
-
-        self.state_store = state_store
-        # NOTE: use ``is not None`` rather than truthiness because
-        # ConversationState defines __len__ (an empty state is falsy but is
-        # still a perfectly valid state object the caller passed in).
-        if state is not None:
-            self.state = state
-        elif state_store is not None:
-            resumed = state_store.load()
-            self.state = resumed if resumed is not None else ConversationState()
-        else:
-            self.state = ConversationState()
-        self.event_bus = event_bus if event_bus is not None else EventBus()
-        #: Optional durable event recorder for offline replay debugging.
-        self.replay_recorder = replay_recorder
-        if replay_recorder is not None:
-            replay_recorder.attach(self.event_bus)
-        #: Optional replay-backed recovery point for asynchronous human
-        #: confirmation. Without it the historical synchronous denial stays
-        #: exactly intact.
-        self.checkpoint_manager = checkpoint_manager
-        self.classifier: TaskClassifier = classifier if classifier is not None else DefaultClassifier()
-        self.context_manager: ContextManager = (
-            context_manager if context_manager is not None else SimpleTruncateContextManager()
+        self.llm = llm
+        cfg = config_from_locals(locals())
+        # Everything both agents derive identically from the config lives in
+        # bootstrap.apply_shared_config (single source of truth, ADR-0001).
+        apply_shared_config(self, cfg)
+        self.classifier: TaskClassifier = (
+            cfg.classifier if cfg.classifier is not None else DefaultClassifier()
         )
-        if isinstance(self.context_manager, SummarizingContextManager) and (
-            self.context_manager.event_bus is None
-        ):
-            # Route summarization-failure events through the agent's bus so
-            # they land in the same observability stream as context.compacted.
-            self.context_manager.event_bus = self.event_bus
-        if model_context_limit is not None:
-            self.model_context_limit = model_context_limit
-        else:
-            # Derive from the bound model instead of assuming one fixed window:
-            # a 128k guess never triggers compaction on an 8k/32k model.
-            self.model_context_limit = infer_context_limit(
-                getattr(self.llm, "model", None)
-            )
-        #: When True, the agent validates conversation-history integrity just
-        #: before each LLM call and emits ``context.integrity_failed`` (never
-        #: silently mutates) if a corrupted tool call/result pairing is found.
-        self.validate_context = validate_context
-        #: Cumulative count of integrity-validation failures (observability).
-        self._context_integrity_failures = 0
-        self.permission_policy: PermissionPolicy = (
-            permission_policy if permission_policy is not None else AllowListPolicy()
-        )
-        self.audit_logger: AuditLogger = (
-            audit_logger if audit_logger is not None else InMemoryAuditLogger()
-        )
-        self.observability_logger = observability_logger
-        if observability_logger is not None:
-            # Attach at construction (not in run()) so run_started is caught.
-            observability_logger.attach(self.event_bus)
-        self.hooks = hooks
-        if hooks is not None and hooks.event_bus is None:
-            # Route hooks.error events through the agent's bus.
-            hooks.event_bus = self.event_bus
-        #: Per-call wall-clock limit for ``tool.execute``. ``None`` disables
-        #: the guard (historical behaviour). On expiry the loop receives an
-        #: error ToolResult and continues. Python cannot safely kill a running
-        #: thread, so timed-out calls retain one of the bounded execution
-        #: slots until they finish; this prevents unbounded queued work.
-        self.tool_timeout = tool_timeout
-        #: Ceiling on how many characters of one tool result enter the history.
-        #: ``0`` disables the cap (the model then sees output verbatim).
-        self.max_tool_output_chars: int = (
-            MAX_TOOL_OUTPUT_CHARS
-            if max_tool_output_chars is None
-            else max_tool_output_chars
-        )
-        #: When True, a batch of tool calls in one model turn is fanned out to
-        #: a thread pool instead of running strictly in order. Gating (hooks,
-        #: policy, confirmation, validation) still runs sequentially on the
-        #: main thread BEFORE anything executes; results are finalized
-        #: (audit, AFTER hooks, state, events) in the model's original order.
-        #: OPT-IN because tools must be thread-safe for it to be sound:
-        #: built-in tools are (each call is an independent subprocess or file
-        #: op), but a custom tool sharing mutable state is not.
-        self.parallel_tool_execution = parallel_tool_execution
         self._executor: ThreadPoolExecutor | None = None
         self._tool_slots = threading.BoundedSemaphore(8)
-        #: Validate model-supplied arguments against each tool's declared
-        #: JSON schema before executing (see ``tool/validation.py``). Invalid
-        #: input becomes an error ToolResult with an actionable message
-        #: instead of a confusing TypeError inside the tool.
-        self.validate_tool_inputs = validate_tool_inputs
-        #: Cooperative cancellation flag, set via :meth:`cancel` from any
-        #: thread. Checked between iterations and between tool calls.
         self._cancel_event = threading.Event()
-        #: Re-entrancy guard: one ``run()`` at a time per instance. A second
-        #: concurrent ``run()`` (e.g. from another thread) is refused rather
-        #: than letting two calls race on shared state (run_id, mode, state).
         self._run_lock = threading.Lock()
-        #: Cooperative pause gate. Set means the loop may continue; clearing it
-        #: pauses only at safe boundaries between completed tool-call rounds.
         self._pause_event = threading.Event()
         self._pause_event.set()
-        #: Cross-thread user messages to add at the next replay-valid boundary.
         self._inbox: queue.Queue[str] = queue.Queue()
-        #: UUID of the in-flight (or most recent) :meth:`run`; ``None`` before
-        #: the first run. Every event emitted during a run carries it.
-        self._run_id: str | None = None
-        self._resuming_checkpoint: bool = False
-        self._pending_confirmation: tuple[ToolCall, dict[str, Any], PermissionDecision] | None = None
-        self._pending_remaining_calls: list[ToolCall] = []
-        # User override of the iteration cap. ``None`` => let routing pick per
-        # mode. Stored separately so an escalation can re-derive the MAX cap.
-        self._max_iterations_override: int | None = max_iterations
-        self.max_iterations: int = max_iterations if max_iterations is not None else self.MODE_MAX_ITERATIONS[AgentMode.MAX]
-        self.mode: AgentMode = AgentMode.MAX
-        self.enable_extended_reasoning: bool = True
-        #: Once any run of this conversation classified MAX (or escalated to
-        #: it), later runs never route back to FLASH. Set on successful MAX
-        #: classification and on escalation - NOT on the exception fallback,
-        #: so a transient classifier outage does not pin MAX forever.
-        self._sticky_max: bool = False
-        #: Running LLM usage totals across all runs of this agent (per-run
-        #: data is in the ``llm.usage`` events; see ``llm/usage.py``).
-        self.usage = UsageAccumulator()
-        #: Rich outcome of the most recent :meth:`run` (see
-        #: :class:`~kinetic_sdk.agent.result.AgentResult`); ``None`` before the
-        #: first run finishes.
-        self.last_result: AgentResult | None = None
-        self._run_started: float | None = None
-        #: Parsed final answer of the last ``run(output_schema=...)`` call
-        #: (None when no schema was requested or validation ultimately failed).
-        self.structured_output: Any = None
-        #: Parsed verification evidence from the last run when the agent
-        #: was required to prove it completed its work.
-        self.verification_evidence: VerificationEvidence | None = None
-        #: Optional long-term memory. When set, a run recalls relevant
-        #: entries BEFORE the user turn (emits ``agent.memory_recalled``) and
-        #: stores the Q/A pair AFTER it (emits ``agent.memory_stored``).
-        self.memory = memory
-        self.memory_recall_limit = memory_recall_limit
-        #: Optional episodic->persistent summariser (see ``memory/``). When a
-        #: consolidator is given and the provider amasses enough episodic
-        #: entries, a run folds them into one persistent summary after it
-        #: stores the Q/A pair (emits ``agent.memory_consolidated``).
-        self.memory_consolidator = memory_consolidator
-        #: When True (default), the LLM call immediately following a turn
-        #: whose tool batch failed gets a request-local reflection nudge in
-        #: its system prompt (never written into history) asking the model to
-        #: diagnose before retrying.
-        self.reflection_on_error = reflection_on_error
-        self._pending_reflection = False
-        #: Request-local output schema active during a structured-output run
-        #: (set per-run, cleared on exit). Declared here so the type is stable.
-        self._active_output_schema: dict[str, Any] | None = None
-        #: Optional root-run cost guardrail (see ``agent/budget.py``). Checked
-        #: before every LLM call; on exhaustion the run stops gracefully with
-        #: an explanatory final text and an ``agent.budget_exceeded`` event —
-        #: no exception escapes the loop. ``None`` (default) = unlimited.
-        self.run_budget = run_budget
-        #: Optional sliding-window repeated-tool-call guard. Disabled by default.
-        self.stuck_detector = stuck_detector
-        #: Inject a strategy-change message after this many consecutive tool
-        #: errors (0 disables the guidance).
-        self.consecutive_tool_error_guidance = consecutive_tool_error_guidance
-        self._consecutive_tool_errors = 0
-        #: Optional per-turn reasoning-effort policy (see :mod:`effort`).
-        self.effort_policy = effort_policy
-        #: Optional durable execution journal (see :mod:`journal`). When set,
-        #: tool requests/completions and (opt-in) task lifecycle markers are
-        #: appended at every execution boundary; the journal is append-only,
-        #: redacted and schema-versioned.
-        self.journal = journal
-        self._journal_recorder: JournalRecorder | None = None
-        #: Persistent crash-recovery checkpoint store (M2). When set, a
-        #: :class:`CheckpointRecord` is written at the same replay-valid
-        #: boundaries as the conversation store, capturing the active task plan
-        #: (revision + completed/pending steps) for safe resume.
-        self.checkpoint_store = checkpoint_store
-        #: Session correlation carried into checkpoints (may be ``""``).
-        self.session_id = session_id
-        #: Optional durable tool-execution outcome registry (M4). When set,
-        #: write/destructive tool dispatches are gated so a known-duplicate or
-        #: UNKNOWN-outcome execution is never re-run.
-        self.tool_execution_registry = tool_execution_registry
-        #: Optional intelligence engine (PR #191). When set, the unified goal
-        #: understanding / strategy pipeline runs on each fresh task and seeds
-        #: a goal brief into the conversation; the result is attached to
-        #: :attr:`intelligence_result`.
-        self.intelligence = intelligence
-        self.intelligence_result: Any | None = None
-        self._intelligence_brief = ""
-        #: Optional Execution Excellence orchestrator (PR #193). Advisory: it
-        #: produces adaptive decisions / verification / tool selection that the
-        #: caller routes through Agent Core; it never executes or grants.
-        self.execution_excellence = execution_excellence
-        self.exec_result: Any | None = None
-        #: Optional Phase-1 autonomy orchestrator (PR #194-#201), advisory.
-        self.autonomy = autonomy
-        self.autonomy_result: Any | None = None
-        #: The validated consumption of the most recent autonomy proposal.
-        self.autonomy_action: Any | None = None
-        #: Bound on how many times Autonomy REPLAN proposals are honoured in one
-        #: run — a replan loop can never spin forever against the run budget.
-        self.autonomy_replan_limit = autonomy_replan_limit
-        self.autonomy_timeout = autonomy_timeout
-        self._replan_used = 0
-        self._replan_pending = False
-        #: Optional Multi-Agent orchestrator (Phase 2, PR #202-#206), advisory.
-        self.multi_agent = multi_agent
-        self.multi_agent_result: Any | None = None
-        self.multi_agent_participants: list[Any] | None = (
-            list(multi_agent_participants) if multi_agent_participants is not None else None
-        )
-        #: Unified enterprise security gate (P0). When set, every tool call is
-        #: authorized at the tool boundary BEFORE execution (the legacy
-        #: ``permission_policy`` gate must also pass — deny-by-default on
-        #: either). ``None`` preserves the historical behaviour exactly.
-        self.security = security
-        self.security_require_tenant = security_require_tenant
-        self.security_require_known_resource = security_require_known_resource
-        self.security_require_known_principal = security_require_known_principal
-        self.agent_id = agent_id
-        #: Propagated security context for this agent's tool calls. When no
-        #: context and no principal are supplied while a security gate is
-        #: active, the agent FAILS CLOSED (every tool call is denied).
-        self.security_context = security_context
-        if agent_principal is not None and security_context is None:
-            self.security_context = build_security_context(
-                agent_principal, correlation_id=self.agent_id or session_id
-            )
-        if security is not None and self.security_context is None:
-            self.security_context = None  # no identity => deny-all (safe default)
-        #: Bounded, structured execution-feedback store (auto-populated when
-        #: ``execution_excellence`` is configured). Ring buffer — old entries
-        #: drop off, memory stays bounded.
-        self.execution_feedback_limit = execution_feedback_limit
-        self._execution_feedback_store: Any = None
-        feedback_store_for(self, execution_feedback_limit)
-        #: A task plan restored from a checkpoint before run() (crash resume);
-        #: ``_setup_task_execution`` reuses it instead of planning afresh.
-        self._restored_plan: TaskPlan | None = None
-        #: Per-run tool-call attempt counters (retries) for journal correlation.
-        self._tool_attempts: dict[str, int] = {}
-        #: Optional explicit task planner (see :mod:`task`). When set, a
-        #: :class:`TaskPlan` is created before the loop starts; step status and
-        #: completion validation become observable and drive ``task.*`` events.
-        self.task_planner = task_planner
-        self.task_plan: TaskPlan | None = None
-        self.replanning_policy = replanning_policy
-        #: Declarative completion rule consulted at final-answer time when a
-        #: task plan is active (opt-in; ``None`` keeps the historical rule).
-        self.completion_policy = completion_policy
-        self.max_completion_retries = max_completion_retries
-        self._completion_retries_left = max_completion_retries
-        #: Retries for tools explicitly declaring a transient failure.
-        self.max_transient_retries = max_transient_retries
-        self.transient_retry_backoff_seconds = transient_retry_backoff_seconds
-        #: Per-tool consecutive-failure counts and open-circuit deadlines.
-        #: This state intentionally lives only for this Agent instance.
-        self._circuit_breakers: dict[str, tuple[int, float | None]] = {}
-        self._stop_reason: str | None = None
-        #: Optional explicit plan created before execution. Planning failures
-        #: fail open: the ordinary tool loop remains available and observable.
-        self.planner = planner
-        self.answer_verifier = answer_verifier
-        self.max_verification_retries = max_verification_retries
-        #: When True (default), a verifier that raises is treated as a
-        #: rejection so it cannot silently approve unverified answers. Set to
-        #: False to fail open (accept on verifier error).
-        self.verifier_fail_closed = verifier_fail_closed
-        self.plan: Plan | None = None
-        #: Tool output is untrusted by default.  ``False`` is the explicit
-        #: opt-out for controlled, purely internal tools.
-        self.verification_required: bool = verification_required
-        self.injection_guard: InjectionGuard | None = (
-            None if injection_guard is False else injection_guard if isinstance(injection_guard, InjectionGuard) else InjectionGuard()
-        )
-
-        tool_list = list(tools or [])
-        self._tools: dict[str, Tool] = {}
-        for tool in tool_list:
-            if tool.name in self._tools:
-                raise ValueError(f"Duplicate tool name: {tool.name!r}")
-            self._tools[tool.name] = tool
-        # Every registered tool becomes a known resource for the enterprise
-        # security gate (so an unknown tool name is denied by default).
-        if self.security is not None and self.security_require_known_resource:
-            for name in self._tools:
-                self.security.register_resource(name)
+        register_tools(self, cfg.tools)
 
     # --- public API ---------------------------------------------------
 
