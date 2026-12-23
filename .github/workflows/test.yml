@@ -5,11 +5,6 @@ on:
   pull_request:
     branches: [main]
 
-# The SDK lives in kinetic_agent_core/, so every run step starts there.
-defaults:
-  run:
-    working-directory: kinetic_agent_core
-
 jobs:
   lint:
     runs-on: ubuntu-latest

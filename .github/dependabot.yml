@@ -1,8 +1,7 @@
 version: 2
 updates:
-  # Python deps live in kinetic_agent_core/pyproject.toml
   - package-ecosystem: "pip"
-    directory: "/kinetic_agent_core"
+    directory: "/"
     schedule:
       interval: "weekly"
     open-pull-requests-limit: 5
