@@ -31,6 +31,15 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
   changes) and merges metadata.
 
 ### Added
+- `kinetic_sdk/terminal/` — `TerminalTool` (`run_shell`): bounded shell
+  execution (cwd confined to a root, hard timeout that SIGKILLs the process
+  group, head+tail output cap, `idempotent = False`, optional container image
+  through the existing Docker wrapper). DESTRUCTIVE + LOCAL/FILESYSTEM, so the
+  deny-by-default policy blocks it until `run_shell` is allow-listed.
+- `kinetic_sdk/agent/test_gate.py` — `TestGateVerifier`, an `AnswerVerifier`
+  that only accepts a final answer when every configured command exits 0. A red
+  command becomes one in-context correction round (bounded by
+  `max_verification_retries`) instead of a shipped answer that claims success.
 - `kinetic_sdk/agent/config.py` — `AgentConfig` (58 knobs, defaults matching
   the constructor), `config_kwargs()`, `config_from_locals()` and
   `validate_agent_config()`: one place to build/inspect/validate an agent

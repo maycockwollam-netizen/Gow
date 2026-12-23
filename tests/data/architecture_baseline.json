@@ -266,6 +266,9 @@
       "AsyncAgent",
       "AsyncDefaultClassifier",
       "AsyncLiteLLMClassifier",
+      "GateCommand",
+      "GateOutcome",
+      "TestGateVerifier",
       "AsyncTaskClassifier",
       "Classification",
       "DefaultClassifier",
@@ -1187,6 +1190,11 @@
       "spawn_async_subagent",
       "spawn_subagent",
       "spawn_subagent_pool"
+    ],
+    "terminal": [
+      "DEFAULT_MAX_OUTPUT_CHARS",
+      "DEFAULT_TIMEOUT_SECONDS",
+      "TerminalTool"
     ],
     "testing": [
       "AsyncMockLLMClient",

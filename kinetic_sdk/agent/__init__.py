@@ -146,6 +146,7 @@ from kinetic_sdk.agent.task import (
     transition_step,
     transition_task,
 )
+from kinetic_sdk.agent.test_gate import GateCommand, GateOutcome, TestGateVerifier
 from kinetic_sdk.agent.verifier import LLMAnswerVerifier
 
 __all__ = [
@@ -214,6 +215,9 @@ __all__ = [
     "AsyncAgent",
     "AsyncDefaultClassifier",
     "AsyncLiteLLMClassifier",
+    "GateCommand",
+    "GateOutcome",
+    "TestGateVerifier",
     "AsyncTaskClassifier",
     "Classification",
     "DefaultClassifier",

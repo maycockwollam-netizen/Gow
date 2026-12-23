@@ -110,6 +110,18 @@ is now centralised — add new wiring in ONE place, not two:
   tracked in `docs/architecture/0010-shared-agent-loop.md`.
 - Prefer `Agent.from_config(llm, cfg)` in examples/docs over 50 kwargs.
 
+## Shell execution & verification gate (added 2026-12)
+- `kinetic_sdk/terminal/TerminalTool` (`run_shell`) is the only supported way
+  for an agent to run commands: it confines cwd to its root, kills the process
+  group on timeout, caps output, and is `idempotent = False`. Do not add ad-hoc
+  `subprocess` calls to tools for "just one command" — wrap them or reuse this.
+- It is DESTRUCTIVE + deny-by-default: any test/example that expects it to run
+  must pass `AllowListPolicy(["run_shell"])`.
+- `kinetic_sdk/agent/test_gate.py:TestGateVerifier` is the objective counterpart
+  of the LLM judge: it runs commands and only accepts when all exit 0. The
+  class is named "Test..." but sets `__test__ = False` so pytest does not try
+  to collect it.
+
 ## Gotchas learned
 - `ConversationState` defines `__len__`, so an empty state is falsy. Always
   use `is not None` (NOT `or`) when defaulting constructor args of this type

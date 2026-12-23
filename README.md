@@ -51,6 +51,35 @@ MODEL=mock PROFILE=mock RUNS=1 OUTPUT_DIR=baseline-smoke bash scripts/run_baseli
 python scripts/make_baseline.py baseline-smoke/results.json --output baseline-smoke/baseline.json
 ```
 
+## Chạy lệnh + "hoàn thành có kiểm tra"
+
+Agent chỉ đọc/ghi file thì không tự kiểm chứng được việc mình làm. Hai mảnh ghép
+mới (đưa từ repo gốc trở lại, viết lại theo chuẩn của bản này):
+
+```python
+from kinetic_sdk.agent import Agent, TestGateVerifier
+from kinetic_sdk.terminal import TerminalTool
+from kinetic_sdk.security.policy import AllowListPolicy
+
+agent = Agent(
+    llm=llm,
+    tools=[TerminalTool("."), *coding_tools],
+    permission_policy=AllowListPolicy(["run_shell", "read_file", "write_file"]),
+    answer_verifier=TestGateVerifier(["pytest -q", "ruff check ."], root="."),
+    max_verification_retries=2,
+)
+agent.run("sửa bug trong parser và chứng minh là đã sửa")
+```
+
+- **`TerminalTool`** (`run_shell`): chạy lệnh trong `root` (chặn `..`), timeout
+  cứng (SIGKILL cả process group), cắt output head+tail, `idempotent = False`
+  (không tự retry lệnh có side-effect), tuỳ chọn `image=` để chạy trong container
+  qua `docker/` wrapper. Mặc định bị **deny-by-default** như mọi tool khác.
+- **`TestGateVerifier`**: là `answer_verifier` — agent chỉ được coi là xong khi
+  mọi lệnh exit 0. Lệnh đỏ → vòng verification có sẵn biến nó thành 1 lượt sửa
+  (kèm tail output) thay vì trả lời "đã xong"; hết lượt thì raise
+  `AnswerNotVerifiedError`.
+
 ## Ghi chú
 
 - Không có endpoint/model nào bị hardcode: classifier FLASH/MAX đọc
