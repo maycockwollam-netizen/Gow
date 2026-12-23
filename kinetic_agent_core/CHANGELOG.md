@@ -5,6 +5,63 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed
+- **Agent loop correctness (cleanup audit)**:
+  - `max_iterations` exhaustion is now reported on `AgentResult.error`
+    (`"max_iterations"`), not only as an `agent.error` event — callers that do
+    not subscribe to the bus can finally tell "the model answered nothing"
+    from "the loop was cut off". Unproductive-loop stops surface the same way.
+  - A hallucinated tool name is reported as `Unknown tool` instead of
+    `Permission denied`. The gate order is now enterprise security → registry
+    lookup → legacy permission policy, so the audit log no longer records
+    denials for tools that do not exist (the enterprise gate still runs first
+    because it must record unknown *resources*).
+  - Tool output is size-capped before it enters the history
+    (`max_tool_output_chars`, default 50k, head+tail with an explicit
+    truncation marker). Previously a 5 MB dump became a 5 MB history message
+    and compaction only ran at the start of the *next* turn.
+  - Transient-retry backoff is cancellation-aware: `cancel()` during the
+    exponential wait returns immediately instead of sleeping it out.
+  - The `execution.feedback_failed` emit path no longer swallows its own
+    failure silently (logged at debug level).
+- **Memory intelligence (autonomy)**: `importance` was never persisted, so
+  `rank()` / weighted search scored every entry at the 0.5 default; it now
+  travels in the entry metadata. `update()` only returned a modified copy and
+  never wrote it back — it now replaces the entry (delete + re-add, so the id
+  changes) and merges metadata.
+
+### Added
+- `kinetic_sdk/agent/config.py` — `AgentConfig` (58 knobs, defaults matching
+  the constructor), `config_kwargs()`, `config_from_locals()` and
+  `validate_agent_config()`: one place to build/inspect/validate an agent
+  configuration, plus `Agent.from_config(llm, cfg, **overrides)` /
+  `AsyncAgent.from_config(...)`.
+- `kinetic_sdk/agent/bootstrap.py` — `apply_shared_config()` (the ~90
+  attributes both agents derive identically), `register_tools()` and
+  `SharedAgentAttributes` (annotation-only class the agents inherit).
+- `kinetic_sdk/agent/common.py` — `AgentLoopCommon`, the 17 loop helpers that
+  are byte-for-byte identical in both agents (no emits, no awaits).
+- `docs/architecture/0010-shared-agent-loop.md` — ADR for merging the sync
+  and async loop (options, decision, migration plan, acceptance criteria).
+
+### Changed
+- `model_context_limit` is inferred from the bound model
+  (`infer_context_limit()`: Claude 200k, GPT-4o 128k, Gemini 1M, unknown →
+  conservative 32 768) instead of always assuming 128k, which never triggered
+  compaction on a smaller window. An explicit value still wins.
+- `autonomy_timeout` defaults to 30s so a hung advisory engine cannot stall
+  the loop; `None` remains an explicit opt-out.
+- Runtime invariants that used `assert` (11 sites) now raise `RuntimeError`,
+  so they survive `python -O`.
+- `Agent.__init__` 365 → 90 lines, `AsyncAgent.__init__` 325 → 109 lines
+  (shared derivation moved to `bootstrap`).
+
+### Tests
+- 1 950 → 1 996 unit tests; `ids.py` coverage 70% → 100%,
+  `autonomy/memory_intelligence.py` 79% → 94%; AST test keeps `assert` out of
+  the agent runtime paths; tests pin the new converter/config/truncation
+  behaviour in both agents.
+
 ### Added
 - **Agent Core — Unified Execution & Enterprise Integration Hardening** —
   Wires the previously advisory engine modules into the real execution loop

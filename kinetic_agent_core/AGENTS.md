@@ -90,12 +90,43 @@ SDK inside the KINETIC coding agent. Architecture is inspired by OpenHands
   alias `kinetic-classifier-v1` (never leak real provider/model name).
   Escalation FLASH->MAX allowed mid-task; MAX->FLASH is NOT within one task.
 
+## Agent construction & loop sharing (added 2026-12)
+Two agents (`Agent`, `AsyncAgent`) accept the same ~58 knobs. That duplication
+is now centralised — add new wiring in ONE place, not two:
+- `agent/config.py` — `AgentConfig` (every knob + its default),
+  `config_from_locals()`, `config_kwargs()`, `validate_agent_config()`.
+  A test pins the dataclass fields to the constructor signature; if you add a
+  constructor parameter, add the field too.
+- `agent/bootstrap.py` — `apply_shared_config(agent, cfg)` derives the ~90
+  attributes both agents share; `register_tools()` owns the tool registry +
+  security catalog; `SharedAgentAttributes` is the annotation-only base class
+  (attributes must be declared there for mypy to see them).
+- `agent/common.py` — `AgentLoopCommon`: loop helpers that are byte-for-byte
+  identical in both agents. RULE: nothing there may call `self._emit` or
+  `await` (the sync agent emits synchronously, the async one returns a
+  coroutine — an un-awaited emit is a silent no-op bug).
+- Anything emit/await-bound stays in the concrete agent and must be mirrored
+  in `tests/test_agent_async_parity.py`. Merging the loop body itself is
+  tracked in `docs/architecture/0010-shared-agent-loop.md`.
+- Prefer `Agent.from_config(llm, cfg)` in examples/docs over 50 kwargs.
+
 ## Gotchas learned
 - `ConversationState` defines `__len__`, so an empty state is falsy. Always
   use `is not None` (NOT `or`) when defaulting constructor args of this type
   in the `Agent` — see `agent/agent.py`.
 - MockLLM replays a scripted list of `LLMResponse`/callables for deterministic
   agent tests (no network). Helper lives in `tests/_helpers.py`.
+- Any NEW internal import edge (e.g. `agent -> llm.capabilities`) makes
+  `tests/test_architecture.py` fail. That is intended: run
+  `python scripts/generate_architecture_baseline.py`, review the JSON diff and
+  commit it in the same PR.
+- `pytest` needs `testpaths = ["tests"]` (set in `pyproject.toml`): without it
+  it also collects `benchmarks/tasks/**/test_*.py`, which are deliberately
+  broken fixtures.
+- Tool output is capped by `max_tool_output_chars` (default 50k). A test that
+  asserts on a huge tool payload must pass `max_tool_output_chars=0`.
+- `ruff --fix` prunes imports that are not yet used — after wiring a new
+  symbol, re-run `ruff check` or the import silently disappears.
 - The session `GITHUB_TOKEN` (a `ghu_` OAuth token) is READ-ONLY for git
   contents: `git push` and Git Data API writes (blobs/trees/commits) return
   403 "Resource not accessible by integration" even though the repo
