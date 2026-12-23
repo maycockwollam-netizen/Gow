@@ -260,7 +260,7 @@ class LiteLLMClassifier(TaskClassifier):
         )
         if client is not None:
             self._client = client
-        elif self._config.configured:
+        elif self._config.model is not None and self._config.api_key is not None:
             # Lazy import so importing this module never forces litellm.
             from kinetic_sdk.llm.client import LiteLLMClient
 

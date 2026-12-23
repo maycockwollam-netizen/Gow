@@ -6,20 +6,47 @@ build-backend = "setuptools.build_meta"
 name = "kinetic-agent-core"
 version = "0.2.0"
 description = "Extracted pure-Python core (agent + subagent + dependencies) from Kinetic-Sdk-agents-"
+readme = "README.md"
 requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "KINETIC" }]
+keywords = ["agent", "llm", "subagent", "sdk"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Typing :: Typed",
+]
 dependencies = []
 
 [project.optional-dependencies]
+# litellm 1.98.0 broke Python 3.10: its new anthropic context_management
+# module does `from typing import NotRequired` (3.11+ only) at import time,
+# making `import litellm` fail entirely on 3.10. Cap below it on 3.10 until
+# upstream fixes; 3.11+ is unaffected.
 llm = [
     "litellm>=1.50,<1.98.0; python_version < '3.11'",
     "litellm>=1.50; python_version >= '3.11'",
 ]
+memory = [
+    "litellm>=1.50,<1.98.0; python_version < '3.11'",
+    "litellm>=1.50; python_version >= '3.11'",
+]
+tokens = ["tiktoken>=0.7"]
+otel = ["opentelemetry-sdk>=1.25"]
 telegram = [
     "python-telegram-bot>=21.0",
 ]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.6", "mypy>=1.10"]
 all = [
     "litellm>=1.50,<1.98.0; python_version < '3.11'",
     "litellm>=1.50; python_version >= '3.11'",
+    "tiktoken>=0.7",
+    "opentelemetry-sdk>=1.25",
     "python-telegram-bot>=21.0",
 ]
 
@@ -28,3 +55,29 @@ include = ["kinetic_sdk*"]
 
 [tool.setuptools.package-data]
 kinetic_sdk = ["py.typed"]
+
+[tool.ruff]
+target-version = "py310"
+# Deliberately narrow: pyflakes (F), syntax-level pycodestyle (E9) and import
+# sorting (I). Broader style rules are a future decision, not silently imposed.
+lint.select = ["F", "E9", "I"]
+
+# Type checking runs at default (non-strict) strictness for now: the SDK is
+# fully annotated, but strict mode flags patterns we deliberately use
+# (kwargs-dispatched Tool.execute overrides, Any-typed JSON payloads).
+[tool.mypy]
+python_version = "3.10"
+packages = ["kinetic_sdk"]
+ignore_missing_imports = true
+warn_redundant_casts = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+# Integration tests (tests/integration/) hit a REAL LLM provider and need a
+# real API key, so they are deselected by default. Run them explicitly with
+# `pytest -m integration` (a CLI -m overrides this addopts filter).
+addopts = "-m 'not integration'"
+markers = [
+    "integration: tests that call a real LLM provider (need an API key; not run by default)",
+]
