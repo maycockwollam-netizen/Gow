@@ -96,6 +96,12 @@ from kinetic_sdk.agent.intelligence.orchestration import (
     intelligence_goal_brief,
 )
 from kinetic_sdk.agent.journal import ExecutionJournal, JournalRecorder
+from kinetic_sdk.agent.loop_steps import (
+    FAIL,
+    RETRY,
+    FinalAnswerOutcome,
+    accept_final_answer,
+)
 from kinetic_sdk.agent.memory_wiring import (
     clear_working_memory as _clear_working_memory_impl,
 )
@@ -901,61 +907,23 @@ class AsyncAgent(AgentLoopCommon):
 
             if final_answer is not None:
                 final_text = final_answer
-                if self.completion_policy is not None and self.task_plan is not None:
-                    problems = self.completion_policy.problems(
-                        self.task_plan,
-                        pending_executions=len(self._pending_remaining_calls),
-                        outstanding_approval=self._pending_confirmation is not None,
-                    )
-                    if problems:
-                        if self._completion_retries_left > 0:
-                            self._completion_retries_left -= 1
-                            await self._emit(
-                                "task.completion_rejected",
-                                {
-                                    "task_id": self.task_plan.task_id,
-                                    "problems": problems,
-                                    "retries_left": self._completion_retries_left,
-                                },
-                            )
-                            self.state.add_user_message(
-                                "The task is not complete yet. Problems: "
-                                + "; ".join(problems)
-                                + ". Continue working and finish the remaining steps, "
-                                "then reply with your final answer again."
-                            )
-                            iteration += 1
-                            continue
-                        await self._emit(
-                            "task.completion_failed",
-                            {"task_id": self.task_plan.task_id, "problems": problems},
-                        )
-                        await self._emit("agent.error", {"reason": "completion_policy", "problems": problems})
-                        return final_text
-                if self.answer_verifier is not None:
-                    accepted, feedback = await self._verify_final_answer(final_answer)
-                    if not accepted:
-                        await self._record_execution_feedback(
-                            kind="verification_failure", verification_failed=True
-                        )
-                        rejected_answer = (final_answer, feedback)
-                        if verification_retries_left <= 0:
-                            await self._raise_answer_not_verified(final_answer, feedback)
-                        verification_retries_left -= 1
-                        self.state.add_user_message(
-                            "The proposed final answer was not verified. Correct it using "
-                            f"the available evidence. Verifier feedback: {feedback or 'No details provided.'}"
-                        )
-                        await self._emit(
-                            "agent.verification_retry",
-                            {"feedback": feedback, "retries_left": verification_retries_left},
-                        )
-                        escalated = await self._maybe_escalate(
-                            iteration, triggered_by_error=True, already_escalated=escalated
-                        )
-                        iteration += 1
-                        continue
-                    rejected_answer = None
+                # Same shared step generator as the sync agent, driven with
+                # awaitable handlers (ADR-0010).
+                outcome = await self._accept_final_answer(
+                    final_answer,
+                    iteration=iteration,
+                    verification_retries_left=verification_retries_left,
+                    escalated=escalated,
+                )
+                verification_retries_left = outcome.verification_retries_left
+                escalated = outcome.escalated
+                if outcome.action == FAIL:
+                    return final_text
+                if outcome.action == RETRY:
+                    rejected_answer = outcome.rejected
+                    iteration += 1
+                    continue
+                rejected_answer = None
                 # Persist only at replay-valid boundaries: an assistant text
                 # turn (no dangling tool_use) or right after tool results.
                 await self._persist_state()
@@ -1526,6 +1494,48 @@ class AsyncAgent(AgentLoopCommon):
         """
         model = str(getattr(self.llm, "model", "") or "").lower()
         return "openai" in model or "gpt" in model
+
+    async def _accept_final_answer(
+        self,
+        answer: str,
+        *,
+        iteration: int,
+        verification_retries_left: int,
+        escalated: bool,
+    ) -> FinalAnswerOutcome:
+        """Drive the shared acceptance step with awaitable effect handlers."""
+        gen = accept_final_answer(
+            self,
+            answer,
+            iteration=iteration,
+            verification_retries_left=verification_retries_left,
+            escalated=escalated,
+        )
+        value: Any = None
+        while True:
+            try:
+                effect = gen.send(value)
+            except StopIteration as stop:
+                return stop.value
+            kind = effect[0]
+            if kind == "emit":
+                await self._emit(effect[1], effect[2])
+                value = None
+            elif kind == "verify":
+                value = await self._verify_final_answer(effect[1])
+            elif kind == "verification_failed":
+                await self._record_execution_feedback(
+                    kind="verification_failure", verification_failed=True
+                )
+                value = None
+            elif kind == "escalate":
+                value = await self._maybe_escalate(
+                    effect[1], triggered_by_error=True, already_escalated=escalated
+                )
+            elif kind == "raise_not_verified":
+                await self._raise_answer_not_verified(effect[1], effect[2])
+            else:  # pragma: no cover - guards a future effect kind
+                raise RuntimeError(f"unknown loop effect: {kind!r}")
 
     async def _verify_final_answer(self, answer: str) -> tuple[bool, str]:
         """Run the synchronous verifier in a worker thread, respecting verifier_fail_closed."""

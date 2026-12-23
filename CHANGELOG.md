@@ -43,6 +43,10 @@ All notable changes to `kinetic-agent-sdk`. Format loosely follows
   are byte-for-byte identical in both agents (no emits, no awaits).
 - `docs/architecture/0010-shared-agent-loop.md` — ADR for merging the sync
   and async loop (options, decision, migration plan, acceptance criteria).
+- `kinetic_sdk/agent/loop_steps.py` — first ADR-0010 slice: the final-answer
+  acceptance step (completion-policy retry/fail + verifier retry/fail) is one
+  generator of effects, driven synchronously by `Agent` and awaited by
+  `AsyncAgent`, so the decisions now live in a single place.
 
 ### Changed
 - `model_context_limit` is inferred from the bound model

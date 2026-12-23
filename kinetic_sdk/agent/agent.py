@@ -81,6 +81,13 @@ from kinetic_sdk.agent.intelligence.orchestration import (
     intelligence_goal_brief,
 )
 from kinetic_sdk.agent.journal import ExecutionJournal, JournalRecorder
+from kinetic_sdk.agent.loop_steps import (
+    FAIL,
+    RETRY,
+    FinalAnswerOutcome,
+    accept_final_answer,
+    drive,
+)
 from kinetic_sdk.agent.memory_wiring import (
     clear_working_memory as _clear_working_memory_impl,
 )
@@ -995,62 +1002,23 @@ class Agent(AgentLoopCommon):
 
             if final_answer is not None:
                 final_text = final_answer
-                if self.completion_policy is not None and self.task_plan is not None:
-                    problems = self.completion_policy.problems(
-                        self.task_plan,
-                        pending_executions=len(self._pending_remaining_calls),
-                        outstanding_approval=self._pending_confirmation is not None,
-                    )
-                    if problems:
-                        if self._completion_retries_left > 0:
-                            self._completion_retries_left -= 1
-                            self._emit(
-                                "task.completion_rejected",
-                                {
-                                    "task_id": self.task_plan.task_id,
-                                    "problems": problems,
-                                    "retries_left": self._completion_retries_left,
-                                },
-                            )
-                            self.state.add_user_message(
-                                "The task is not complete yet. Problems: "
-                                + "; ".join(problems)
-                                + ". Continue working and finish the remaining steps, "
-                                "then reply with your final answer again."
-                            )
-                            iteration += 1
-                            continue
-                        self._emit(
-                            "task.completion_failed",
-                            {"task_id": self.task_plan.task_id, "problems": problems},
-                        )
-                        self._emit("agent.error", {"reason": "completion_policy", "problems": problems})
-                        return final_text
-                if self.answer_verifier is not None:
-                    accepted, feedback = self._verify_final_answer(final_answer)
-                    if not accepted:
-                        self._record_execution_feedback(
-                            kind="verification_failure",
-                            verification_failed=True,
-                        )
-                        rejected_answer = (final_answer, feedback)
-                        if verification_retries_left <= 0:
-                            self._raise_answer_not_verified(final_answer, feedback)
-                        verification_retries_left -= 1
-                        self.state.add_user_message(
-                            "The proposed final answer was not verified. Correct it using "
-                            f"the available evidence. Verifier feedback: {feedback or 'No details provided.'}"
-                        )
-                        self._emit(
-                            "agent.verification_retry",
-                            {"feedback": feedback, "retries_left": verification_retries_left},
-                        )
-                        escalated = self._maybe_escalate(
-                            iteration, triggered_by_error=True, already_escalated=escalated
-                        )
-                        iteration += 1
-                        continue
-                    rejected_answer = None
+                # Acceptance (completion policy + verifier) is one shared step
+                # generator, driven here with sync handlers (ADR-0010).
+                outcome = self._accept_final_answer(
+                    final_answer,
+                    iteration=iteration,
+                    verification_retries_left=verification_retries_left,
+                    escalated=escalated,
+                )
+                verification_retries_left = outcome.verification_retries_left
+                escalated = outcome.escalated
+                if outcome.action == FAIL:
+                    return final_text
+                if outcome.action == RETRY:
+                    rejected_answer = outcome.rejected
+                    iteration += 1
+                    continue
+                rejected_answer = None
                 # Persist only at replay-valid boundaries: an assistant text
                 # turn (no dangling tool_use) or right after tool results.
                 self._persist_state()
@@ -1647,6 +1615,39 @@ class Agent(AgentLoopCommon):
             self._record_execution_feedback(kind="task_cancelled")
         else:
             self._record_execution_feedback(kind="task_failed")
+
+    def _accept_final_answer(
+        self,
+        answer: str,
+        *,
+        iteration: int,
+        verification_retries_left: int,
+        escalated: bool,
+    ) -> FinalAnswerOutcome:
+        """Drive the shared acceptance step with sync effect handlers."""
+        handlers = {
+            "emit": lambda effect: self._emit(effect[1], effect[2]),
+            "verify": lambda effect: self._verify_final_answer(effect[1]),
+            "verification_failed": lambda effect: self._record_execution_feedback(
+                kind="verification_failure", verification_failed=True
+            ),
+            "escalate": lambda effect: self._maybe_escalate(
+                effect[1], triggered_by_error=True, already_escalated=escalated
+            ),
+            "raise_not_verified": lambda effect: self._raise_answer_not_verified(
+                effect[1], effect[2]
+            ),
+        }
+        return drive(
+            accept_final_answer(
+                self,
+                answer,
+                iteration=iteration,
+                verification_retries_left=verification_retries_left,
+                escalated=escalated,
+            ),
+            handlers,
+        )
 
     def _verify_final_answer(self, answer: str) -> tuple[bool, str]:
         """Run the optional verifier, failing closed for an invalid verdict.

@@ -1,6 +1,8 @@
 # ADR-0010 — One loop for `Agent` and `AsyncAgent`
 
-Status: **proposed** (first slice shipped: `kinetic_sdk/agent/common.py`)
+Status: **in progress** — slice 1 shipped: `agent/common.py` (17 shared
+helpers) and `agent/loop_steps.py` (final-answer acceptance as an effect
+generator with sync/async drivers).
 
 ## Context
 
@@ -57,11 +59,12 @@ event loop into the sync path (A) or a codegen step (C).
 
 ## Migration plan for B
 
-1. Define `LoopEffect` (`emit`, `call_llm`, `run_tool_batch`, `sleep`,
-   `checkpoint`) and a `LoopState` holding the per-iteration variables.
-2. Port `_run_loop` to `def loop_steps(state) -> Iterator[LoopEffect]`
-   returning the text to `send()` after each effect — one copy, no runtime
-   imports (same rule as `orchestrator.py`).
+1. ~~Define `LoopEffect` and driver~~ — done for `emit` / `verify` /
+   `verification_failed` / `escalate` / `raise_not_verified` in
+   `agent/loop_steps.py` (see `accept_final_answer` + `drive`).
+2. Port the rest of `_run_loop` step by step (tool batch, `call_llm`,
+   compaction, budget, inbox drain), one PR per step. Each step is a generator
+   in `loop_steps.py`; the agent classes keep only the drivers.
 3. `Agent._run_loop` performs each effect synchronously; `AsyncAgent._run_loop`
    awaits it. Both keep their existing public behaviour and events.
 4. Port `_run_with_guard`, `_execute_tool_calls*` and the memory/journal
