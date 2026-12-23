@@ -96,6 +96,27 @@ def test_agent_max_iterations_safety():
     assert any(e.payload.get("reason") == "max_iterations" for e in events)
 
 
+def test_agent_max_iterations_sets_result_error():
+    """Hitting the cap must be visible on the result, not only as an event."""
+    loop = tool_response("c", "echo", {"message": "x"})
+    llm = MockLLM([loop] * 100)
+    agent = Agent(
+        llm=llm, tools=[EchoTool()], permission_policy=PermissivePolicy(), max_iterations=2
+    )
+    assert agent.run("loop forever") == ""
+    assert agent.last_result.error == "max_iterations"
+    assert agent.last_result.cancelled is False
+
+
+def test_agent_normal_completion_has_no_error():
+    """A clean run leaves ``error`` empty so callers can trust it."""
+    agent = Agent(
+        llm=MockLLM([text_response("done")]), tools=[], permission_policy=PermissivePolicy()
+    )
+    assert agent.run("hi") == "done"
+    assert agent.last_result.error is None
+
+
 def test_agent_emits_lifecycle_events():
     llm = MockLLM(
         [

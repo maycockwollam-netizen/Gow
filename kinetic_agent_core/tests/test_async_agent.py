@@ -114,6 +114,23 @@ async def test_max_iterations_emits_error_event():
     assert any(e.payload.get("reason") == "max_iterations" for e in seen)
 
 
+async def test_max_iterations_sets_result_error():
+    """Mirror of the sync agent: the cap lands on ``last_result.error``."""
+    entries = [tool_response(f"c{i}", "echo", {"message": "x"}) for i in range(10)]
+    agent = make_agent(
+        AsyncMockLLMClient(entries), tools=[AsyncMockTool("echo", result="x")], max_iterations=2
+    )
+    assert await agent.run("loop") == ""
+    assert agent.last_result.error == "max_iterations"
+    assert agent.last_result.cancelled is False
+
+
+async def test_normal_completion_has_no_error():
+    agent = make_agent(AsyncMockLLMClient([text_response("done")]))
+    assert await agent.run("hi") == "done"
+    assert agent.last_result.error is None
+
+
 async def test_unknown_tool_returns_error_to_model():
     llm = AsyncMockLLMClient([
         tool_response("c1", "ghost", {}),

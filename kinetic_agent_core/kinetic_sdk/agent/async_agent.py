@@ -843,7 +843,9 @@ class AsyncAgent:
         if self.memory is not None:
             await self._clear_working_memory()
         self._active_output_schema = None
-        self.last_result = self._build_result(final_text=final_text)
+        self.last_result = self._build_result(
+            final_text=final_text, error=self._stop_reason
+        )
         return final_text
 
     def _build_result(self, final_text: str, error: str | None = None) -> AgentResult:
@@ -1228,6 +1230,9 @@ class AsyncAgent:
             if rejected_answer is not None:
                 await self._raise_answer_not_verified(*rejected_answer)
             logger.warning("Agent hit max_iterations=%d", self.max_iterations)
+            # Mirror the sync agent: the cap is reported on the result so a
+            # caller not subscribed to the event bus can see the loop stopped.
+            self._stop_reason = "max_iterations"
             await self._emit(
                 "agent.error",
                 {"reason": "max_iterations", "iterations": self.max_iterations},
