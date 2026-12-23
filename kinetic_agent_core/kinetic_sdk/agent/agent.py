@@ -98,6 +98,7 @@ from kinetic_sdk.agent.orchestrator import (
     first_user_message,
     format_tool_output,
     idempotency_key,
+    infer_context_limit,
     needs_idempotency_key,
     preview,
     system_prompt_append,
@@ -412,9 +413,14 @@ class Agent:
             # Route summarization-failure events through the agent's bus so
             # they land in the same observability stream as context.compacted.
             self.context_manager.event_bus = self.event_bus
-        self.model_context_limit: int = (
-            model_context_limit if model_context_limit is not None else self.DEFAULT_MODEL_CONTEXT_LIMIT
-        )
+        if model_context_limit is not None:
+            self.model_context_limit = model_context_limit
+        else:
+            # Derive from the bound model instead of assuming one fixed window:
+            # a 128k guess never triggers compaction on an 8k/32k model.
+            self.model_context_limit = infer_context_limit(
+                getattr(self.llm, "model", None)
+            )
         #: When True, the agent validates conversation-history integrity just
         #: before each LLM call and emits ``context.integrity_failed`` (never
         #: silently mutates) if a corrupted tool call/result pairing is found.

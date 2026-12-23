@@ -26,6 +26,7 @@ from kinetic_sdk.agent.planning import Plan
 from kinetic_sdk.context.injection import InjectionGuard
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.hooks.base import HookResult
+from kinetic_sdk.llm.capabilities import model_capabilities
 from kinetic_sdk.llm.client import LLMResponse, ToolCall
 from kinetic_sdk.tool.base import Tool, ToolResult, ToolRiskLevel
 from kinetic_sdk.verify import VerificationEvidence
@@ -63,6 +64,11 @@ def format_tool_output(result: ToolResult) -> str:
         return str(payload)
 
 
+#: Context window assumed when the bound model is not recognised. Deliberately
+#: smaller than the historical 128k guess: compacting a little early is cheap,
+#: while overflowing a small window fails the whole call.
+UNKNOWN_MODEL_CONTEXT_LIMIT = 32_768
+
 #: Default wall-clock budget for one autonomy stage. Autonomy is advisory, so
 #: it must never be able to stall the loop: an engine that exceeds this is
 #: abandoned and the run continues without a proposal.
@@ -72,6 +78,19 @@ DEFAULT_AUTONOMY_TIMEOUT = 30.0
 #: ~50k chars is roughly 12k tokens: large enough for a real file read or test
 #: log, small enough that one runaway tool cannot blow the context window.
 MAX_TOOL_OUTPUT_CHARS = 50_000
+
+
+def infer_context_limit(model: str | None) -> int:
+    """Best-effort context window for *model* (``UNKNOWN_MODEL_CONTEXT_LIMIT``).
+
+    Uses the capability table's family heuristics; an unrecognised model gets
+    the conservative default instead of silently assuming a huge window.
+    """
+    if model:
+        window = model_capabilities(model).context_window
+        if window:
+            return window
+    return UNKNOWN_MODEL_CONTEXT_LIMIT
 
 
 def truncate_tool_output(output: str, max_chars: int | None) -> str:

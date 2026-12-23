@@ -11,6 +11,10 @@ from __future__ import annotations
 import pytest
 
 from kinetic_sdk.agent.agent import Agent
+from kinetic_sdk.agent.orchestrator import (
+    UNKNOWN_MODEL_CONTEXT_LIMIT,
+    infer_context_limit,
+)
 from kinetic_sdk.context.manager import (
     ContextBudget,
     ContextManager,
@@ -749,7 +753,33 @@ def test_agent_can_disable_compaction_with_noop_manager():
 def test_agent_default_context_manager_is_simple_truncate():
     agent = Agent(llm=MockLLM([text_response("x")]))
     assert isinstance(agent.context_manager, SimpleTruncateContextManager)
-    assert agent.model_context_limit == Agent.DEFAULT_MODEL_CONTEXT_LIMIT
+    # The window is inferred from the bound model; "mock-model" is not a known
+    # family, so the conservative fallback applies instead of the old 128k guess.
+    assert agent.model_context_limit == infer_context_limit("mock-model")
+    assert agent.model_context_limit == UNKNOWN_MODEL_CONTEXT_LIMIT
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [
+        ("anthropic/claude-sonnet-4-5", 200_000),
+        ("openai/gpt-4o-mini", 128_000),
+        ("gemini/gemini-2.5-flash", 1_000_000),
+        ("some/unknown-model", UNKNOWN_MODEL_CONTEXT_LIMIT),
+        (None, UNKNOWN_MODEL_CONTEXT_LIMIT),
+    ],
+)
+def test_agent_infers_context_limit_from_model(model, expected):
+    llm = MockLLM([text_response("x")], model=model) if model else MockLLM([text_response("x")])
+    if model is None:
+        llm.model = None  # type: ignore[attr-defined]
+    agent = Agent(llm=llm)
+    assert agent.model_context_limit == expected
+
+
+def test_explicit_model_context_limit_wins():
+    agent = Agent(llm=MockLLM([text_response("x")]), model_context_limit=8_192)
+    assert agent.model_context_limit == 8_192
 
 
 

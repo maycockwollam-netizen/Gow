@@ -113,6 +113,7 @@ from kinetic_sdk.agent.orchestrator import (
     first_user_message,
     format_tool_output,
     idempotency_key,
+    infer_context_limit,
     needs_idempotency_key,
     preview,
     system_prompt_append,
@@ -366,9 +367,12 @@ class AsyncAgent:
         ):
             # Route summarization-failure events through the agent's bus.
             self.context_manager.event_bus = self.event_bus
-        self.model_context_limit: int = (
-            model_context_limit if model_context_limit is not None else self.DEFAULT_MODEL_CONTEXT_LIMIT
-        )
+        if model_context_limit is not None:
+            self.model_context_limit = model_context_limit
+        else:
+            self.model_context_limit = infer_context_limit(
+                getattr(self.llm, "model", None)
+            )
         self.validate_context = validate_context
         self._context_integrity_failures = 0
         self.permission_policy: PermissionPolicy = (

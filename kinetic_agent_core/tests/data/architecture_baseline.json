@@ -46,6 +46,7 @@
     "agent.orchestrator -> kinetic_sdk.context.injection",
     "agent.orchestrator -> kinetic_sdk.conversation.state",
     "agent.orchestrator -> kinetic_sdk.hooks.base",
+    "agent.orchestrator -> kinetic_sdk.llm.capabilities",
     "agent.orchestrator -> kinetic_sdk.llm.client",
     "agent.recovery -> kinetic_sdk.security.redact",
     "agent.settings -> kinetic_sdk.llm.registry",
