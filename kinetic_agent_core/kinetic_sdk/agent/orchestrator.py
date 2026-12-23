@@ -63,13 +63,40 @@ def format_tool_output(result: ToolResult) -> str:
         return str(payload)
 
 
+#: Default ceiling on how much of a single tool result enters the history.
+#: ~50k chars is roughly 12k tokens: large enough for a real file read or test
+#: log, small enough that one runaway tool cannot blow the context window.
+MAX_TOOL_OUTPUT_CHARS = 50_000
+
+
+def truncate_tool_output(output: str, max_chars: int | None) -> str:
+    """Keep the head and tail of *output*, eliding the middle.
+
+    A tool that dumps a 5 MB log must not be able to overflow the model's
+    window: the history keeps the beginning (what the command printed first)
+    and the end (errors/summaries) plus an explicit marker the model can act
+    on. ``None`` or a non-positive *max_chars* disables truncation.
+    """
+    if max_chars is None or max_chars <= 0 or len(output) <= max_chars:
+        return output
+    head = max_chars // 2
+    tail = max_chars - head
+    omitted = len(output) - max_chars
+    return (
+        output[:head]
+        + f"\n... [truncated: {omitted} of {len(output)} chars omitted] ...\n"
+        + output[-tail:]
+    )
+
+
 def tool_output_for_state(
     call: ToolCall,
     result: ToolResult,
     injection_guard: InjectionGuard | None,
+    max_chars: int | None = MAX_TOOL_OUTPUT_CHARS,
 ) -> str:
-    """Format and structurally fence external tool output before storage."""
-    output = format_tool_output(result)
+    """Format, size-cap and structurally fence tool output before storage."""
+    output = truncate_tool_output(format_tool_output(result), max_chars)
     if injection_guard is not None:
         return injection_guard.wrap(output, f"tool:{call.name}")
     return output

@@ -15,6 +15,7 @@ from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.conversation.state import ConversationState
 from kinetic_sdk.event.bus import Event, EventBus
 from kinetic_sdk.security.policy import PermissivePolicy
+from kinetic_sdk.testing import MockTool
 from tests._helpers import EchoTool, FailingTool, MockLLM, text_response, tool_response
 
 
@@ -126,6 +127,46 @@ def test_unknown_tool_is_reported_as_unknown_not_as_permission_denied():
     assert block["is_error"] is True
     assert "Unknown tool" in block["content"]
     assert "Permission denied" not in block["content"]
+
+
+def test_large_tool_output_is_truncated_before_it_enters_history():
+    """A runaway tool result must not be able to blow the context window."""
+    big = "A" * 200_000 + "TAIL_MARKER"
+    llm = MockLLM([tool_response("c1", "dump", {}), text_response("ok")])
+    agent = Agent(
+        llm=llm,
+        tools=[MockTool("dump", result=big)],
+        permission_policy=PermissivePolicy(),
+        max_tool_output_chars=1_000,
+    )
+    agent.run("dump it")
+    stored = str(agent.state.messages[2]["content"])
+    assert len(stored) < 2_000, len(stored)
+    assert "truncated:" in stored
+    assert "TAIL_MARKER" in stored  # tail is kept
+
+
+def test_small_tool_output_is_not_truncated():
+    llm = MockLLM([tool_response("c1", "echo", {"message": "x"}), text_response("ok")])
+    agent = Agent(llm=llm, tools=[EchoTool()], permission_policy=PermissivePolicy())
+    agent.run("hi")
+    stored = str(agent.state.messages[2]["content"])
+    assert "truncated:" not in stored
+
+
+def test_tool_output_cap_can_be_disabled():
+    big = "A" * 5_000
+    llm = MockLLM([tool_response("c1", "dump", {}), text_response("ok")])
+    agent = Agent(
+        llm=llm,
+        tools=[MockTool("dump", result=big)],
+        permission_policy=PermissivePolicy(),
+        max_tool_output_chars=0,
+    )
+    agent.run("dump it")
+    stored = str(agent.state.messages[2]["content"])
+    assert "truncated:" not in stored
+    assert len(stored) >= 5_000
 
 
 def test_agent_emits_lifecycle_events():

@@ -155,6 +155,20 @@ async def test_unknown_tool_is_not_masked_by_permission_policy():
     assert "Permission denied" not in block["content"]
 
 
+async def test_large_tool_output_is_truncated():
+    big = "A" * 200_000 + "TAIL_MARKER"
+    agent = make_agent(
+        AsyncMockLLMClient([tool_response("c1", "dump", {}), text_response("ok")]),
+        tools=[AsyncMockTool("dump", result=big)],
+        max_tool_output_chars=1_000,
+    )
+    await agent.run("dump it")
+    stored = str(agent.state.messages[2]["content"])
+    assert len(stored) < 2_000
+    assert "truncated:" in stored
+    assert "TAIL_MARKER" in stored
+
+
 async def test_tool_exception_becomes_error_result():
     async def boom(**params):
         raise RuntimeError("kaboom")

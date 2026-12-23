@@ -20,6 +20,7 @@ from kinetic_sdk.agent.orchestrator import (
     preview,
     system_prompt_append,
     tool_output_for_state,
+    truncate_tool_output,
     verification_problems,
 )
 from kinetic_sdk.agent.planning import Plan
@@ -57,6 +58,27 @@ def test_format_tool_output_round_trips() -> None:
     assert format_tool_output(ToolResult(output={"a": 1})) == '{"a": 1}'
     # Error results become a JSON error envelope.
     assert format_tool_output(ToolResult(error="boom")) == '{"error": "boom"}'
+
+
+def test_truncate_tool_output_keeps_head_and_tail() -> None:
+    out = truncate_tool_output("H" * 500 + "T" * 500, 100)
+    assert out.startswith("H" * 50)
+    assert out.endswith("T" * 50)
+    assert "truncated: 900 of 1000 chars omitted" in out
+    assert len(out) < 200
+
+
+def test_truncate_tool_output_is_a_noop_below_the_cap() -> None:
+    assert truncate_tool_output("small", 100) == "small"
+    assert truncate_tool_output("small", 0) == "small"
+    assert truncate_tool_output("small", None) == "small"
+
+
+def test_tool_output_for_state_applies_the_cap() -> None:
+    call = ToolCall(id="c1", name="dump", arguments={})
+    capped = tool_output_for_state(call, ToolResult(output="A" * 10_000), None, 100)
+    assert len(capped) < 200
+    assert "truncated:" in capped
 
 
 def test_tool_output_for_state_fences_when_guard_present() -> None:

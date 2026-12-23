@@ -105,6 +105,7 @@ from kinetic_sdk.agent.memory_wiring import (
 )
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.orchestrator import (
+    MAX_TOOL_OUTPUT_CHARS,
     accepts_idempotency_key,
     assistant_content,
     budget_check,
@@ -269,6 +270,7 @@ class AsyncAgent:
         observability_logger: ObservabilityLogger | None = None,
         hooks: HookRegistry | None = None,
         tool_timeout: float | None = None,
+        max_tool_output_chars: int | None = None,
         state_store: ConversationStore | None = None,
         replay_recorder: ReplayRecorder | None = None,
         validate_tool_inputs: bool = True,
@@ -384,11 +386,19 @@ class AsyncAgent:
             hooks.event_bus = self.event_bus
         if tool_timeout is not None and tool_timeout <= 0:
             raise ValueError("tool_timeout must be positive")
+        if max_tool_output_chars is not None and max_tool_output_chars < 0:
+            raise ValueError("max_tool_output_chars must be >= 0 (0 disables the cap)")
         #: Per-call wall-clock limit for ``Tool.execute_async``. ``None``
         #: disables the guard. On expiry the loop receives an error
         #: ToolResult and continues; a native-async tool is cancelled for
         #: real, a thread-bridged sync tool keeps running in the background.
         self.tool_timeout = tool_timeout
+        #: Ceiling on how many characters of one tool result enter the history.
+        self.max_tool_output_chars: int = (
+            MAX_TOOL_OUTPUT_CHARS
+            if max_tool_output_chars is None
+            else max_tool_output_chars
+        )
         #: When True, a batch of tool calls in one model turn is fanned out
         #: with ``asyncio.gather`` instead of running strictly in order.
         #: Gating (hooks, policy, confirmation, validation) still runs
@@ -2431,7 +2441,9 @@ class AsyncAgent:
         return format_tool_output(result)
 
     def _tool_output_for_state(self, call: ToolCall, result: ToolResult) -> str:
-        return tool_output_for_state(call, result, self.injection_guard)
+        return tool_output_for_state(
+            call, result, self.injection_guard, self.max_tool_output_chars
+        )
 
     @staticmethod
     def _preview(value: Any, limit: int = 200) -> str:
