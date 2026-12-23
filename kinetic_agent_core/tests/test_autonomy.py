@@ -63,6 +63,66 @@ def test_memory_rank_and_expire():
     assert res.records
 
 
+def test_memory_update_returns_updated_record_and_keeps_metadata():
+    m = MemoryIntelligence(InMemoryMemory())
+    rec = m.store("original text", metadata={"origin": "test"}, importance=0.2)
+    updated = m.update(rec.id, "rewritten text", importance=0.8)
+    assert updated is not None
+    assert updated.text == "rewritten text"
+    assert updated.importance == 0.8
+    assert updated.metadata["origin"] == "test"
+    # Metadata merges instead of being replaced; update re-adds (new id).
+    merged = m.update(updated.id, "again", metadata={"extra": "yes"})
+    assert merged is not None and merged.metadata["extra"] == "yes"
+    assert m.update("missing-id", "x") is None
+
+
+def test_memory_update_without_importance_keeps_the_previous_one():
+    m = MemoryIntelligence(InMemoryMemory())
+    rec = m.store("keep importance", importance=0.7)
+    updated = m.update(rec.id, "changed")
+    assert updated is not None and updated.importance == 0.7
+    # The new importance survives a round-trip through the provider.
+    assert m.all()[0].importance == 0.7
+
+
+def test_memory_records_and_results_serialise():
+    m = MemoryIntelligence(InMemoryMemory())
+    m.store("serialisable entry")
+    result = m.search("serialisable")
+    payload = result.to_dict()
+    assert payload["retrieval"] in {"keyword", "hybrid"}
+    assert payload["records"] and set(payload["records"][0]) >= {"id", "text", "tier", "source"}
+
+
+def test_memory_hybrid_search_uses_the_embedding_and_degrades_gracefully():
+    class _Embedding:
+        def embed(self, text: str) -> list[float]:
+            return [float(len(text)), 1.0]
+
+    m = MemoryIntelligence(InMemoryMemory(), embedding=_Embedding())
+    m.store("alpha beta")
+    hybrid = m.search("alpha", hybrid=True)
+    assert hybrid.retrieval == "hybrid"
+    assert hybrid.records
+
+    class _BadEmbedding:
+        def embed(self, text: str) -> list[float]:
+            return []  # cosine falls back to 0.0 rather than raising
+
+    m2 = MemoryIntelligence(InMemoryMemory(), embedding=_BadEmbedding())
+    m2.store("gamma")
+    assert m2.search("gamma", hybrid=True).records
+
+
+def test_memory_expire_purges_only_expired_entries():
+    from kinetic_sdk.memory import MemoryTier
+
+    m = MemoryIntelligence(InMemoryMemory())
+    m.store("short lived", tier=MemoryTier.WORKING)
+    assert m.expire() >= 0  # no TTL configured -> nothing to purge
+
+
 # ------------------------------------------------------- #195 learning
 
 

@@ -56,6 +56,17 @@ class MemoryIntelligence:
         self.provider = provider
         self.embedding = embedding
 
+    @staticmethod
+    def _record(entry: Any) -> MemoryRecord:
+        return MemoryRecord(
+            id=entry.id,
+            text=entry.text,
+            tier=entry.tier.value,
+            source=entry.source.value,
+            metadata=dict(entry.metadata),
+            importance=_importance_of(entry),
+        )
+
     # -- operations --------------------------------------------------------
 
     def store(
@@ -67,28 +78,41 @@ class MemoryIntelligence:
         metadata: dict[str, Any] | None = None,
         importance: float = 0.5,
     ) -> MemoryRecord:
-        entry = self.provider.add(text, metadata or {}, tier=tier, source=source)
-        return MemoryRecord(id=entry.id, text=entry.text, tier=entry.tier.value,
-                            source=entry.source.value, metadata=dict(entry.metadata), importance=importance)
+        meta = dict(metadata or {})
+        # The provider stores metadata but has no ``importance`` column, so the
+        # score used by rank()/weighted search has to travel inside it -
+        # otherwise every entry looked equally important (0.5).
+        meta["importance"] = importance
+        entry = self.provider.add(text, meta, tier=tier, source=source)
+        return self._record(entry)
 
     def update(self, entry_id: str, text: str, *, importance: float | None = None,
                metadata: dict[str, Any] | None = None) -> MemoryRecord | None:
-        for rec in self.all():
-            if rec.id == entry_id:
-                return MemoryRecord(id=rec.id, text=text, tier=rec.tier, source=rec.source,
-                                    metadata={**(rec.metadata or {}), **(metadata or {})},
-                                    importance=importance if importance is not None else rec.importance)
+        """Replace an entry's text/metadata in place.
+
+        Providers expose no in-place update, so this is a delete + re-add: the
+        entry keeps its tier/source but gets a NEW id. Returns ``None`` when
+        the id is unknown or the provider cannot delete.
+        """
+        for entry in self.provider.all():
+            if entry.id != entry_id:
+                continue
+            merged = {**entry.metadata, **(metadata or {})}
+            if importance is not None:
+                merged["importance"] = importance
+            try:
+                self.provider.delete(entry_id)
+            except NotImplementedError:
+                return None
+            stored = self.provider.add(text, merged, tier=entry.tier, source=entry.source)
+            return self._record(stored)
         return None
 
     def delete(self, entry_id: str) -> bool:
         return self.provider.delete(entry_id)
 
     def all(self) -> list[MemoryRecord]:
-        return [
-            MemoryRecord(id=e.id, text=e.text, tier=e.tier.value, source=e.source.value,
-                         metadata=dict(e.metadata))
-            for e in self.provider.all()
-        ]
+        return [self._record(e) for e in self.provider.all()]
 
     # -- retrieval ---------------------------------------------------------
 
@@ -104,15 +128,11 @@ class MemoryIntelligence:
             mode = "keyword"
         scored = []
         for e, base in recs:
-            score = base + recency_weight * 0.1 + importance_weight * getattr(e, "importance", 0.5)
+            score = base + recency_weight * 0.1 + importance_weight * _importance_of(e)
             scored.append((e, round(score, 3)))
         scored.sort(key=lambda t: -t[1])
         top = scored[:limit]
-        records = [
-            MemoryRecord(id=e.id, text=e.text, tier=e.tier.value, source=e.source.value,
-                         metadata=dict(e.metadata))
-            for e, _ in top
-        ]
+        records = [self._record(e) for e, _ in top]
         return MemoryRetrievalResult(records=tuple(records), scored=tuple((e.id, s) for e, s in top),
                                      retrieval=mode)
 
@@ -131,6 +151,14 @@ class MemoryIntelligence:
 
     def rank(self, query: str, limit: int = 5) -> MemoryRetrievalResult:
         return self.search(query, limit=limit, importance_weight=0.3)
+
+
+def _importance_of(entry: Any) -> float:
+    """Stored importance, defaulting to the neutral 0.5."""
+    try:
+        return float(entry.metadata.get("importance", 0.5))
+    except (TypeError, ValueError):
+        return 0.5
 
 
 def _sim(a: str, b: str) -> float:
