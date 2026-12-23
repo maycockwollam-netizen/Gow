@@ -41,7 +41,7 @@ otel = ["opentelemetry-sdk>=1.25"]
 telegram = [
     "python-telegram-bot>=21.0",
 ]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "ruff>=0.6", "mypy>=1.10"]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "pytest-cov>=5.0", "ruff>=0.6", "mypy>=1.10"]
 all = [
     "litellm>=1.50,<1.98.0; python_version < '3.11'",
     "litellm>=1.50; python_version >= '3.11'",
@@ -81,3 +81,13 @@ addopts = "-m 'not integration'"
 markers = [
     "integration: tests that call a real LLM provider (need an API key; not run by default)",
 ]
+
+[tool.coverage.run]
+source = ["kinetic_sdk"]
+branch = false
+
+[tool.coverage.report]
+# Keep the gate honest: a small buffer below the measured total so ordinary
+# refactors do not fail CI, but a real coverage loss does.
+fail_under = 85
+skip_covered = true

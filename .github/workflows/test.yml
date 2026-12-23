@@ -55,8 +55,8 @@ jobs:
       - name: Install dependencies
         run: pip install -e ".[dev,llm,tokens,otel]"
 
-      - name: Run tests
-        run: pytest -q
+      - name: Run tests (with coverage gate)
+        run: pytest -q --cov --cov-report=term-missing
 
   # Dependency audit: fails on a known-vulnerable pinned dependency. Runs
   # against the same extras CI installs so it audits what we actually ship.

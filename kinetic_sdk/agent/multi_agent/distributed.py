@@ -170,6 +170,37 @@ class SqliteWorkerRegistry(WorkerRegistry):
         for row in self._conn.execute("SELECT id, state, last_heartbeat FROM workers"):
             self._rows[row[0]] = (row[1], row[2])
 
+    def _persist(self, worker_id: str, state: WorkerLifecycle) -> None:
+        """Mirror an in-memory change into the SQLite row (upsert)."""
+        now = time.monotonic()
+        self._rows[worker_id] = (state.value, now)
+        self._conn.execute(
+            "INSERT INTO workers (id, state, last_heartbeat) VALUES (?, ?, ?) "
+            "ON CONFLICT(id) DO UPDATE SET state=excluded.state, "
+            "last_heartbeat=excluded.last_heartbeat",
+            (worker_id, state.value, now),
+        )
+        self._conn.commit()
+
+    def register(self, worker_id: str, token: str) -> bool:
+        registered = super().register(worker_id, token)
+        if registered:
+            self._persist(worker_id, WorkerLifecycle.READY)
+        return registered
+
+    def transition(self, worker_id: str, to: WorkerLifecycle) -> bool:
+        moved = super().transition(worker_id, to)
+        if moved:
+            self._persist(worker_id, to)
+        return moved
+
+    def heartbeat(self, worker_id: str) -> bool:
+        beaten = super().heartbeat(worker_id)
+        if beaten:
+            state = self.state(worker_id) or WorkerLifecycle.READY
+            self._persist(worker_id, state)
+        return beaten
+
     def close(self) -> None:
         self._conn.close()
 

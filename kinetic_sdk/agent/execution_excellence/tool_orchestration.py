@@ -145,8 +145,10 @@ def detect_conflicts(
         conflicts.append(Conflict("unsafe_parallel", a.name, b.name,
                                   "non-idempotent/unknown side effect — run sequentially"))
     if shared_resources:
-        inter = shared_resources
-        if inter:
-            conflicts.append(Conflict("shared_resource", a.name, b.name,
-                                      f"shared: {sorted(inter)}"))
+        # Deliberately conservative: the caller declaring ANY shared resource
+        # means parallel execution cannot be assumed safe. (Tool capabilities
+        # describe what a tool does, not which resources it touches, so they
+        # cannot narrow this set.)
+        conflicts.append(Conflict("shared_resource", a.name, b.name,
+                                  f"shared: {sorted(shared_resources)}"))
     return conflicts
