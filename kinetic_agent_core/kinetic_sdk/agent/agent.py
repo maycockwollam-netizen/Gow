@@ -34,7 +34,6 @@ from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Iterable, Literal
 
 from kinetic_sdk.agent.bootstrap import (
-    SharedAgentAttributes,
     apply_shared_config,
     register_tools,
 )
@@ -50,6 +49,7 @@ from kinetic_sdk.agent.checkpoint_store import (
     CheckpointStore,
 )
 from kinetic_sdk.agent.classifier import DefaultClassifier, TaskClassifier
+from kinetic_sdk.agent.common import AgentLoopCommon
 from kinetic_sdk.agent.config import (
     AgentConfig,
     config_from_locals,
@@ -66,11 +66,7 @@ from kinetic_sdk.agent.engine_integration import (
     run_multi_agent_stage,
 )
 from kinetic_sdk.agent.execution import (
-    circuit_is_open,
     enforce_parallel_thread_safety,
-    record_circuit_result,
-    resolve_max_transient_retries,
-    resolve_tool_timeout,
 )
 from kinetic_sdk.agent.execution_idempotency import (
     ExecutionOutcome,
@@ -100,17 +96,9 @@ from kinetic_sdk.agent.memory_wiring import (
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.orchestrator import (
     DEFAULT_AUTONOMY_TIMEOUT,
-    accepts_idempotency_key,
-    assistant_content,
     budget_check,
-    first_user_message,
-    format_tool_output,
-    idempotency_key,
-    needs_idempotency_key,
-    preview,
     system_prompt_append,
     tool_output_for_state,
-    verification_problems,
 )
 from kinetic_sdk.agent.planning import AnswerVerifier, Plan, PlanStrategy
 from kinetic_sdk.agent.result import AgentResult
@@ -118,7 +106,6 @@ from kinetic_sdk.agent.structured import (
     DEFAULT_STRUCTURED_RETRIES,
     OUTPUT_SCHEMA_TOOL,
     can_use_output_tool,
-    output_schema_tool_schema,
     output_tool_instruction,
     schema_instruction,
 )
@@ -207,7 +194,7 @@ class AnswerNotVerifiedError(RuntimeError):
         self.feedback = feedback
 
 
-class Agent(SharedAgentAttributes):
+class Agent(AgentLoopCommon):
     """A tool-calling agent bound to one LLM and a set of tools.
 
     Args:
@@ -437,19 +424,6 @@ class Agent(SharedAgentAttributes):
         self._tools[tool.name] = tool
         if self.security is not None and self.security_require_known_resource:
             self.security.register_resource(tool.name)
-
-    def tool_schemas(self) -> list[dict[str, Any]]:
-        """Return the tool definitions to send to the model.
-
-        When a structured ``output_schema`` run is active the ``respond``
-        pseudo-tool is appended so the model can submit its final answer as a
-        tool call (arguments ARE the answer).
-        """
-        schemas = [t.to_schema() for t in self._tools.values()]
-        active = getattr(self, "_active_output_schema", None)
-        if active is not None:
-            schemas.append(output_schema_tool_schema(active))
-        return schemas
 
     def run(
         self,
@@ -789,15 +763,6 @@ class Agent(SharedAgentAttributes):
             },
         )
 
-    def _apply_mode(self, mode: AgentMode, rationale: str = "") -> None:
-        """Set :attr:`mode` and derive the iteration cap + reasoning flag."""
-        self.mode = mode
-        self.enable_extended_reasoning = mode is AgentMode.MAX
-        if self._max_iterations_override is not None:
-            self.max_iterations = self._max_iterations_override
-        else:
-            self.max_iterations = self.MODE_MAX_ITERATIONS[mode]
-
     def cancel(self) -> None:
         """Ask the in-flight :meth:`run` to stop cooperatively.
 
@@ -845,11 +810,6 @@ class Agent(SharedAgentAttributes):
         if not isinstance(text, str) or not text.strip():
             raise ValueError("text must be a non-empty string")
         self._inbox.put(text)
-
-    @property
-    def cancelled(self) -> bool:
-        """True after :meth:`cancel` until the next :meth:`run` starts."""
-        return self._cancel_event.is_set()
 
     def restore_task_plan(self, task_plan: TaskPlan, *, run_id: str | None = None) -> None:
         """Seed a crash-recovered task plan before :meth:`run`.
@@ -1208,10 +1168,6 @@ class Agent(SharedAgentAttributes):
             self.state.add_user_message(message)
             self._emit("agent.message_injected", {"message": message})
 
-    def _first_user_message(self) -> str | None:
-        """Return the most recent user text message, if any (for re-runs)."""
-        return first_user_message(self.state)
-
     def _maybe_compact_context(self) -> None:
         """Compact the history before an LLM call when over the threshold.
 
@@ -1347,9 +1303,6 @@ class Agent(SharedAgentAttributes):
         for event, payload in events:
             self._emit(event, payload)
         return action
-
-    def _verification_problems(self) -> list[str]:
-        return verification_problems(self.verification_evidence)
 
     def _planning_task(self, user_message: str | None) -> str:
         """The task text passed to planners/verifiers.
@@ -1646,17 +1599,6 @@ class Agent(SharedAgentAttributes):
                 duration_seconds=result.duration_seconds,
             )
 
-    def _journal_tool_requested(self, call: ToolCall) -> None:
-        """Append a tool.requested marker right before actual execution."""
-        if self._journal_recorder is None:
-            return
-        attempt = self._tool_attempts.get(call.id, 0)
-        self._journal_recorder.tool_requested(
-            call.name,
-            attempt_id=attempt_id(call.id, attempt) if attempt else None,
-            tool_execution_id=call.id,
-        )
-
     def _journal_approval_paused(self) -> None:
         """Record the durable confirmation pause before raising to the caller."""
         if self._journal_recorder is None or self._pending_confirmation is None:
@@ -1858,13 +1800,6 @@ class Agent(SharedAgentAttributes):
                 "agent.checkpoint_failed",
                 {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
             )
-
-    def _assistant_content(self, response: LLMResponse) -> Any:
-        """Build the assistant message ``content`` to store in history.
-
-        Delegates to the shared :func:`kinetic_sdk.agent.orchestrator`.
-        """
-        return assistant_content(response)
 
     def _execute_tool_calls(self, calls: list[ToolCall]) -> bool:
         """Execute each tool call in order and append results to the state.
@@ -2359,33 +2294,6 @@ class Agent(SharedAgentAttributes):
             },
         )
 
-    def _tool_timeout(self, tool: Tool) -> float | None:
-        return resolve_tool_timeout(tool.execution_policy, self.tool_timeout)
-
-    def _max_transient_retries(self, tool: Tool) -> int:
-        return resolve_max_transient_retries(tool.execution_policy, self.max_transient_retries)
-
-    def _circuit_is_open(self, tool: Tool) -> bool:
-        return circuit_is_open(
-            tool.execution_policy, self._circuit_breakers, tool.name
-        )
-
-    def _record_circuit_result(self, name: str, tool: Tool, result: ToolResult) -> None:
-        record_circuit_result(
-            tool.execution_policy, self._circuit_breakers, name, result
-        )
-
-    @staticmethod
-    def _accepts_idempotency_key(tool: Tool) -> bool:
-        return accepts_idempotency_key(tool)
-
-    @staticmethod
-    def _needs_idempotency_key(tool: Tool) -> bool:
-        return needs_idempotency_key(tool)
-
-    def _idempotency_key(self, tool: Tool, arguments: dict[str, Any]) -> str:
-        return idempotency_key(tool, arguments, self._run_id)
-
     def _trigger_hooks(self, point: HookPoint, context: HookContext) -> list[HookResult]:
         """Run the hooks registered for *point*, or nothing when unconfigured."""
         if self.hooks is None:
@@ -2461,26 +2369,11 @@ class Agent(SharedAgentAttributes):
             self._emit(*event)
         return result
 
-    @staticmethod
-    def _format_tool_output(result: ToolResult) -> str:
-        """Serialise a ToolResult to a string the model can read back."""
-        return format_tool_output(result)
-
     def _tool_output_for_state(self, call: ToolCall, result: ToolResult) -> str:
         """Format and structurally fence external tool output before storage."""
         return tool_output_for_state(
             call, result, self.injection_guard, self.max_tool_output_chars
         )
-
-    @staticmethod
-    def _preview(value: Any, limit: int = 200) -> str:
-        """Truncate a value to a short string for event payloads/logs."""
-        return preview(value, limit)
-
-    @property
-    def run_id(self) -> str | None:
-        """UUID of the current/last :meth:`run`, or ``None`` before any run."""
-        return self._run_id
 
     def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
         """Publish a lifecycle event if a bus is attached.

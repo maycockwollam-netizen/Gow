@@ -49,6 +49,7 @@
     "agent.bootstrap -> kinetic_sdk.security.audit",
     "agent.bootstrap -> kinetic_sdk.security.policy",
     "agent.classifier -> kinetic_sdk.llm.client",
+    "agent.common -> kinetic_sdk.llm.client",
     "agent.config -> kinetic_sdk.context.injection",
     "agent.config -> kinetic_sdk.context.manager",
     "agent.config -> kinetic_sdk.conversation.state",
