@@ -2115,7 +2115,14 @@ class Agent(SharedAgentAttributes):
     def _retry_transient_tool(
         self, call: ToolCall, tool: Tool, arguments: dict[str, Any], result: ToolResult
     ) -> ToolResult:
-        """Retry explicitly transient tool failures with bounded exponential backoff."""
+        """Retry explicitly transient tool failures with bounded exponential backoff.
+
+        Each attempt goes back through :meth:`_run_tool`, so the per-tool
+        timeout and the bounded execution slots still apply. In the parallel
+        batch path these retries run AFTER the batch's futures are collected,
+        so the backoff never delays another call's result; the wait itself is
+        cancellation-aware.
+        """
         retries = 0
         while (
             result.is_error
@@ -2130,7 +2137,10 @@ class Agent(SharedAgentAttributes):
                 {"name": call.name, "id": call.id, "attempt": retries, "delay_seconds": delay},
             )
             if delay:
-                time.sleep(delay)
+                # Interruptible backoff: a cancel() during the wait returns
+                # immediately instead of sleeping out the full delay.
+                if self._cancel_event.wait(delay):
+                    break
             self._tool_attempts[call.id] = retries
             self._journal_tool_requested(call)
             result = self._run_tool(tool, arguments)

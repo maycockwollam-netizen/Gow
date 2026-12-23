@@ -169,6 +169,34 @@ async def test_large_tool_output_is_truncated():
     assert "TAIL_MARKER" in stored
 
 
+async def test_retry_backoff_is_cancellation_aware():
+    """Mirror of sync: cancelling during backoff releases the wait at once."""
+    import time as _time
+
+    from kinetic_sdk.tool.base import ToolFailureCategory, ToolResult
+
+    flaky = AsyncMockTool(
+        "flaky",
+        result=ToolResult(error="try again", failure_category=ToolFailureCategory.TRANSIENT),
+    )
+    agent = make_agent(
+        AsyncMockLLMClient([tool_response("c1", "flaky", {})] * 3),
+        tools=[flaky],
+        max_transient_retries=5,
+        transient_retry_backoff_seconds=5.0,
+    )
+
+    async def canceller():
+        await asyncio.sleep(0.15)
+        agent.cancel()
+
+    started = _time.perf_counter()
+    await asyncio.gather(agent.run("go"), canceller())
+    elapsed = _time.perf_counter() - started
+    assert elapsed < 2.0, f"cancel did not interrupt the backoff ({elapsed:.1f}s)"
+    assert agent.cancelled is True
+
+
 async def test_tool_exception_becomes_error_result():
     async def boom(**params):
         raise RuntimeError("kaboom")

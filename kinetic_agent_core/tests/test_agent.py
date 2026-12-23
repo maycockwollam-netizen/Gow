@@ -200,6 +200,33 @@ def test_verify_final_answer_without_verifier_raises():
         agent._verify_final_answer("answer")
 
 
+def test_retry_backoff_is_cancellation_aware():
+    """cancel() during a retry backoff must return at once, not sleep it out."""
+    import threading
+    import time as _time
+
+    from kinetic_sdk.tool.base import ToolFailureCategory, ToolResult
+
+    flaky = MockTool(
+        "flaky",
+        result=ToolResult(error="try again", failure_category=ToolFailureCategory.TRANSIENT),
+    )
+    llm = MockLLM([tool_response("c1", "flaky", {})] * 3)
+    agent = Agent(
+        llm=llm,
+        tools=[flaky],
+        permission_policy=PermissivePolicy(),
+        max_transient_retries=5,
+        transient_retry_backoff_seconds=5.0,
+    )
+    threading.Timer(0.15, agent.cancel).start()
+    started = _time.perf_counter()
+    agent.run("go")
+    elapsed = _time.perf_counter() - started
+    assert elapsed < 2.0, f"cancel did not interrupt the backoff ({elapsed:.1f}s)"
+    assert agent.cancelled is True
+
+
 def test_agent_emits_lifecycle_events():
     llm = MockLLM(
         [

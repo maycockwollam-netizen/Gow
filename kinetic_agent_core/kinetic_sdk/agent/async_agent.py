@@ -2109,7 +2109,11 @@ class AsyncAgent(SharedAgentAttributes):
                 "agent.tool_retry", {"name": call.name, "id": call.id, "attempt": retries, "delay_seconds": delay}
             )
             if delay:
-                await asyncio.sleep(delay)
+                # Interruptible backoff: cancel() releases the wait at once.
+                try:
+                    await asyncio.wait_for(self._cancel_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
             self._tool_attempts[call.id] = retries
             self._journal_tool_requested(call)
             result = await self._run_tool(tool, arguments)
