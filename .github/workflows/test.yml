@@ -63,6 +63,24 @@ jobs:
       - name: Run tests
         run: pytest -q
 
+  # Dependency audit: fails on a known-vulnerable pinned dependency. Runs
+  # against the same extras CI installs so it audits what we actually ship.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install -e ".[llm,tokens,otel]" pip-audit
+
+      - name: Audit dependencies
+        run: pip-audit --progress-spinner off
+
   # Benchmark smoke gate: runs the deterministic mock oracle pipeline so a
   # rotted solution patch or a broken harness fails fast. Needs no secrets.
   bench-smoke:

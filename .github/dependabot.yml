@@ -1,0 +1,20 @@
+version: 2
+updates:
+  # Python deps live in kinetic_agent_core/pyproject.toml
+  - package-ecosystem: "pip"
+    directory: "/kinetic_agent_core"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+    groups:
+      dev-tooling:
+        patterns: ["pytest*", "ruff", "mypy", "coverage"]
+      runtime:
+        patterns: ["litellm", "tiktoken", "opentelemetry*", "python-telegram-bot"]
+    labels: ["dependencies"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    labels: ["dependencies", "ci"]
