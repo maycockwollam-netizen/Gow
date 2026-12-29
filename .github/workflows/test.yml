@@ -71,7 +71,9 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -e ".[llm,tokens,otel]" pip-audit
+        run: |
+          pip install --upgrade "setuptools>=84.1.0"
+          pip install -e ".[llm,tokens,otel,server]" pip-audit
 
       - name: Audit dependencies
         run: pip-audit --progress-spinner off

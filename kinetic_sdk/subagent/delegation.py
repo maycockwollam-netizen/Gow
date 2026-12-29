@@ -36,6 +36,7 @@ context.
 
 from __future__ import annotations
 
+import contextvars
 import logging
 import threading
 import uuid
@@ -444,8 +445,10 @@ def run_subagent(
         finally:
             done.set()
 
+    parent_ctx = contextvars.copy_context()
     worker = threading.Thread(
-        target=_run_child,
+        target=parent_ctx.run,
+        args=(_run_child,),
         name=f"kinetic-subagent-{spec.name}",
         daemon=True,
     )
