@@ -803,7 +803,7 @@ class SessionManager:
         hooks.register(HookPoint.AFTER_TOOL_CALL, after_tool_hook)
         hooks.register(HookPoint.ON_PERMISSION_CHECK, permission_hook)  # type: ignore[arg-type]
 
-        async def on_bus_event(ev: Event) -> None:
+        def on_bus_event(ev: Event) -> None:
             nonlocal assistant_added
             if ev.type == "agent.turn_started":
                 rec.iterations += 1
@@ -954,12 +954,22 @@ class SessionManager:
         task = asyncio.create_task(_drive_agent())
         active_run.task = task
 
+        sse_pad = ":" + (" " * 2048) + "\n\n"
         try:
+            yield sse_pad
             while True:
-                frame = await queue.get()
+                try:
+                    frame = await asyncio.wait_for(queue.get(), timeout=10.0)
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+                    continue
                 if frame is None:
                     break
-                yield f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"
+                payload_str = f"data: {json.dumps(frame, ensure_ascii=False)}\n\n"
+                if frame.get("type") in ("permission.requested", "agent.start"):
+                    yield payload_str + sse_pad
+                else:
+                    yield payload_str
         except asyncio.CancelledError:
             self.cancel_run(session_id)
             raise

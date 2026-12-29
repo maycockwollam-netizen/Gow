@@ -1957,12 +1957,30 @@ import {
           return;
         }
         const ap = e.target.closest('.approve-btn');
-        if (ap && state.pendingApproval && state.pendingApproval.id === ap.getAttribute('data-approve')) {
-          state.pendingApproval.resolve('approved'); return;
+        if (ap) {
+          const aid = ap.getAttribute('data-approve');
+          if (state.pendingApproval && state.pendingApproval.id === aid) {
+            state.pendingApproval.resolve('approved');
+          } else if (state.backendConnected && aid) {
+            const it = cur().items.find((x) => x.id === aid);
+            if (it) it.decision = 'approved';
+            renderAll();
+            resolveApproval(cur().id, aid, 'approved').catch((err) => toast(`Lỗi gửi xác nhận: ${err.message}`));
+          }
+          return;
         }
         const dn = e.target.closest('.deny-btn');
-        if (dn && state.pendingApproval && state.pendingApproval.id === dn.getAttribute('data-deny')) {
-          state.pendingApproval.resolve('denied'); return;
+        if (dn) {
+          const aid = dn.getAttribute('data-deny');
+          if (state.pendingApproval && state.pendingApproval.id === aid) {
+            state.pendingApproval.resolve('denied');
+          } else if (state.backendConnected && aid) {
+            const it = cur().items.find((x) => x.id === aid);
+            if (it) it.decision = 'denied';
+            renderAll();
+            resolveApproval(cur().id, aid, 'denied').catch((err) => toast(`Lỗi gửi xác nhận: ${err.message}`));
+          }
+          return;
         }
         const cp = e.target.closest('.copy-code-btn');
         if (cp) copyText(decodeURIComponent(cp.getAttribute('data-copy-code')), 'Đã copy code');
