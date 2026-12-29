@@ -1,4 +1,5 @@
-tailwind.config = {
+if (typeof tailwind !== 'undefined') {
+  tailwind.config = {
       darkMode: 'class',
       theme: {
         extend: {
@@ -21,3 +22,4 @@ tailwind.config = {
         }
       }
     };
+}

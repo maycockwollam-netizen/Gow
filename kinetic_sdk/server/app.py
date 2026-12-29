@@ -238,7 +238,7 @@ def create_app(
         async def serve_index() -> FileResponse:
             return FileResponse(index_html)
 
-        for subdir in ("src", "styles"):
+        for subdir in ("src", "styles", "vendor"):
             sub_path = static_dir / subdir
             if sub_path.is_dir():
                 app.mount(f"/{subdir}", StaticFiles(directory=str(sub_path)), name=subdir)

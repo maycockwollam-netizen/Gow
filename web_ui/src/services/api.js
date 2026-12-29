@@ -1,5 +1,6 @@
 // Live API + SSE client for Gow's kinetic_sdk.server FastAPI backend
-export const API_BASE_URL = window.GOW_API_BASE || '/api';
+export const API_BASE_URL =
+  window.GOW_API_BASE || new URL('api', document.baseURI).toString().replace(/\/$/, '');
 
 async function requestJson(path, options = {}) {
   const res = await fetch(`${API_BASE_URL}${path}`, {
