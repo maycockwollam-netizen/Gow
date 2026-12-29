@@ -295,8 +295,11 @@
             <div id="ev-iters" class="font-mono text-xs text-ink mt-0.5">0/20</div>
           </div>
         </div>
-        <div class="flex items-center justify-between shrink-0">
-          <span class="font-mono text-[11px] text-inkMuted">EventBus → SSE Stream</span>
+        <div class="flex items-center justify-between gap-2 shrink-0">
+          <div class="inline-flex rounded-md border border-line bg-panel p-0.5 text-[10.5px] font-mono">
+            <button id="events-mode-sse" type="button" class="rounded px-2 py-0.5 bg-hover text-ink transition">SSE</button>
+            <button id="events-mode-audit" type="button" class="rounded px-2 py-0.5 text-inkMuted hover:text-ink transition">Audit</button>
+          </div>
           <div class="flex gap-1.5">
             <button id="copy-sse-btn" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[11px] text-inkMuted hover:text-ink">Copy</button>
             <button id="clear-sse-btn" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[11px] text-inkMuted hover:text-rose-400">Clear</button>
@@ -312,13 +315,15 @@
         </div>
         <div class="rounded-lg border border-line bg-elevated p-2.5 font-mono text-[11px] space-y-1 text-inkMuted">
           <div><span class="text-sky-400">GET </span> /api/health · /api/workspace</div>
-          <div><span class="text-sky-400">GET </span> /api/files · /api/files/content?path=...</div>
-          <div><span class="text-sky-400">GET </span> /api/diffs</div>
-          <div><span class="text-emerald-400">POST</span> /api/terminal</div>
+          <div><span class="text-sky-400">GET </span> / <span class="text-amber-400">PUT</span> /api/files/content?path=...</div>
+          <div><span class="text-sky-400">GET </span> /api/diffs · <span class="text-emerald-400">POST</span> /api/git/revert · /commit</div>
+          <div><span class="text-emerald-400">POST</span> /api/terminal · /api/uploads</div>
+          <div><span class="text-sky-400">GET </span> / <span class="text-rose-400">DEL</span> /api/memory · /api/audit</div>
           <div><span class="text-sky-400">GET </span> /api/sessions · <span class="text-emerald-400">POST</span> /api/sessions</div>
           <div><span class="text-emerald-400">POST</span> /api/sessions/{id}/events (SSE)</div>
           <div><span class="text-amber-400">POST</span> /api/sessions/{id}/approvals/{aid}</div>
           <div><span class="text-rose-400">POST</span> /api/sessions/{id}/cancel · /compact</div>
+          <div><span class="text-emerald-400">POST</span> / <span class="text-rose-400">DEL</span> /api/sessions/{id}/worktree(/merge)</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-amber-400">PUT</span> /api/settings</div>
         </div>
         <div class="space-y-1.5">
@@ -450,7 +455,7 @@ app = create_app(ServerConfig(workspace_root=Path(".")))</pre>
     </div>
   </div>
 
-  <script src="src/bundle.js?v=4" defer></script>
+  <script src="src/bundle.js?v=5" defer></script>
 
 </body>
 </html>

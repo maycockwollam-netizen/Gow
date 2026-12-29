@@ -306,6 +306,52 @@ function clearMemory() {
   });
 }
 
+function saveFileContent(path, content) {
+  return requestJson('/files/content', {
+    method: 'PUT',
+    body: JSON.stringify({ path, content }),
+  });
+}
+
+function revertGitFile(path) {
+  return requestJson('/git/revert', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
+}
+
+function commitGitChanges(message, files = null) {
+  const payload = files ? { message, files } : { message };
+  return requestJson('/git/commit', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+function fetchAuditLog(limit = 100) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return requestJson(`/audit?${params.toString()}`);
+}
+
+function clearAuditLog() {
+  return requestJson('/audit', {
+    method: 'DELETE',
+  });
+}
+
+function mergeSessionWorktree(sessionId, deleteAfter = false) {
+  return requestJson(`/sessions/${encodeURIComponent(sessionId)}/worktree/merge`, {
+    method: 'POST',
+    body: JSON.stringify({ deleteAfter }),
+  });
+}
+
+function cleanupSessionWorktree(sessionId) {
+  return requestJson(`/sessions/${encodeURIComponent(sessionId)}/worktree`, {
+    method: 'DELETE',
+  });
+}
+
 async function sendPromptStream({
   sessionId,
   prompt,
@@ -460,6 +506,10 @@ async function sendPromptStream({
         llmTesting: false,
         mcpTestStatus: {},
         memorySummary: null,
+        editingFile: false,
+        editingFileContent: '',
+        eventsViewMode: 'sse',
+        auditEntries: [],
         running: false,
         pendingApproval: null,
         timers: [],
@@ -494,6 +544,7 @@ async function sendPromptStream({
           runtimeMode: 'local',
           worktreeBase: 'main',
           worktreePrefix: 'gow/',
+          dockerImage: 'python:3.12-slim',
           dockerCpu: '2',
           dockerMem: '4g',
         },
@@ -934,14 +985,24 @@ async function sendPromptStream({
 
         if (it.kind === 'approval') {
           const d = it.decision;
+          const risk = String(it.riskLevel || '').toLowerCase();
+          const riskBadge = risk === 'high'
+            ? '<span class="rounded border border-rose-500/40 bg-rose-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-rose-300">HIGH RISK</span>'
+            : risk === 'medium'
+            ? '<span class="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] text-amber-300">MEDIUM</span>'
+            : '';
           return `<div class="rounded-xl border border-lineStrong border-l-2 ${
-            d === 'approved' ? 'border-l-emerald-400' : d === 'denied' ? 'border-l-rose-400' : 'border-l-amber-400'
+            d === 'approved' ? 'border-l-emerald-400' : d === 'denied' ? 'border-l-rose-400' : risk === 'high' ? 'border-l-rose-500' : 'border-l-amber-400'
           } bg-elevated px-4 py-3 space-y-2">
-            <div class="flex items-center justify-between text-xs">
-              <span class="font-medium text-ink">${d === 'approved' ? 'Đã cho phép chạy lệnh' : d === 'denied' ? 'Đã từ chối lệnh' : 'Xác nhận chạy lệnh shell?'}</span>
-              <span class="font-mono text-[11px] text-inkFaint">${esc(it.tool)}</span>
+            <div class="flex items-center justify-between gap-2 text-xs">
+              <div class="flex flex-wrap items-center gap-2 min-w-0">
+                <span class="font-medium text-ink">${d === 'approved' ? 'Đã cho phép chạy lệnh' : d === 'denied' ? 'Đã từ chối lệnh' : 'Xác nhận chạy lệnh?'}</span>
+                ${riskBadge}
+              </div>
+              <span class="font-mono text-[11px] text-inkFaint shrink-0">${esc(it.tool)}</span>
             </div>
-            <pre class="rounded-lg bg-rail border border-line px-3 py-2 font-mono text-xs text-neutral-200">$ ${esc(it.command)}</pre>
+            ${it.riskReason && !d ? `<div class="text-[11px] text-inkMuted">${esc(it.riskReason)}</div>` : ''}
+            <pre class="rounded-lg bg-rail border border-line px-3 py-2 font-mono text-xs text-neutral-200 overflow-x-auto">$ ${esc(it.command)}</pre>
             ${
               !d
                 ? `<div class="flex items-center gap-2">
@@ -1047,20 +1108,39 @@ async function sendPromptStream({
         renderTasksPane();
         $('files-root-label').textContent = `${state.project} /`;
 
-        // Diffs
-        $('pane-changes').innerHTML = s.diffs.length
+        // Diffs + Worktree banner + Quick Commit bar
+        const wtBanner = s.worktreeBranch
+          ? `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px]">
+              <span class="font-mono text-sky-200 truncate">worktree: ${esc(s.worktreeBranch)}</span>
+              <div class="flex items-center gap-1.5 shrink-0">
+                <button type="button" id="wt-merge-btn" class="rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-[10.5px] text-emerald-200 hover:bg-emerald-500/25 transition">Merge</button>
+                <button type="button" id="wt-clean-btn" class="rounded border border-line bg-panel px-2 py-0.5 text-[10.5px] text-inkMuted hover:text-rose-300 transition">Xóa WT</button>
+              </div>
+            </div>`
+          : '';
+        const commitBar = s.diffs.length
+          ? `<div class="flex items-center gap-1.5 rounded-xl border border-line bg-panel p-2">
+              <input id="git-commit-msg" type="text" placeholder="Commit message..." class="min-w-0 flex-1 rounded-md border border-lineStrong bg-elevated px-2.5 py-1 text-xs text-ink placeholder-inkFaint focus:outline-none" />
+              <button type="button" id="git-commit-btn" class="shrink-0 rounded-md bg-ink px-2.5 py-1 text-[11px] font-semibold text-canvas hover:bg-neutral-300 transition">Commit</button>
+            </div>`
+          : '';
+        const diffCards = s.diffs.length
           ? s.diffs
               .map(
                 (d) => `<div class="overflow-hidden rounded-xl border border-line bg-panel">
                   <div class="flex items-center justify-between gap-2 border-b border-line px-3 py-2 text-xs">
                     <span class="font-mono text-neutral-200 truncate">${esc(d.file)}</span>
-                    <span class="font-mono text-[10.5px] shrink-0"><span class="text-emerald-400">+${d.add}</span> <span class="text-rose-400">-${d.del}</span></span>
+                    <div class="flex items-center gap-2 shrink-0">
+                      <span class="font-mono text-[10.5px]"><span class="text-emerald-400">+${d.add}</span> <span class="text-rose-400">-${d.del}</span></span>
+                      <button type="button" data-revert-file="${esc(d.file)}" class="diff-revert-btn rounded border border-line px-1.5 py-0.5 text-[10px] text-inkMuted hover:border-rose-500/40 hover:text-rose-300 transition">Revert</button>
+                    </div>
                   </div>
                   <div class="py-1">${renderDiffLines(d.lines)}</div>
                 </div>`
               )
               .join('')
           : '<div class="py-12 text-center text-xs text-inkFaint">Chưa có thay đổi file trong phiên này.</div>';
+        $('pane-changes').innerHTML = wtBanner + commitBar + diffCards;
 
         // Files
         const filesList = state.workspaceFiles.length ? state.workspaceFiles : WORKSPACE_FILES;
@@ -1077,12 +1157,26 @@ async function sendPromptStream({
         const previewContent = currentPath
           ? (state.fileCache[currentPath] ?? 'Đang tải nội dung file...')
           : 'Không có file nào trong workspace.';
-        $('file-preview').innerHTML = currentPath
-          ? `<div class="mb-2 flex items-center justify-between border-b border-line pb-2 text-[11px]">
+        if (!currentPath) {
+          $('file-preview').innerHTML = '<div class="py-8 text-center text-xs text-inkFaint">Không có file nào.</div>';
+        } else if (state.editingFile) {
+          $('file-preview').innerHTML = `<div class="mb-2 flex items-center justify-between gap-2 border-b border-line pb-2 text-[11px]">
               <span class="text-neutral-300 truncate">${esc(currentPath)}</span>
-              <button type="button" data-attach-file="${esc(currentPath)}" class="attach-from-preview shrink-0 rounded border border-line bg-elevated px-2 py-0.5 text-[10px] text-inkMuted hover:text-ink">Gắn @context</button>
-            </div><pre class="text-neutral-300">${esc(previewContent)}</pre>`
-          : '<div class="py-8 text-center text-xs text-inkFaint">Không có file nào.</div>';
+              <div class="flex shrink-0 items-center gap-1.5">
+                <button type="button" id="cancel-file-btn" class="rounded border border-line bg-panel px-2 py-0.5 text-[10px] text-inkMuted hover:text-ink">Hủy</button>
+                <button type="button" id="save-file-btn" class="rounded bg-ink px-2 py-0.5 text-[10px] font-semibold text-canvas hover:bg-neutral-300">Lưu</button>
+              </div>
+            </div>
+            <textarea id="file-editor-ta" spellcheck="false" class="h-72 w-full resize-y rounded-lg border border-lineStrong bg-rail p-2.5 font-mono text-[11.5px] leading-relaxed text-neutral-200 focus:outline-none">${esc(state.editingFileContent)}</textarea>`;
+        } else {
+          $('file-preview').innerHTML = `<div class="mb-2 flex items-center justify-between gap-2 border-b border-line pb-2 text-[11px]">
+              <span class="text-neutral-300 truncate">${esc(currentPath)}</span>
+              <div class="flex shrink-0 items-center gap-1.5">
+                <button type="button" id="edit-file-btn" class="rounded border border-line bg-elevated px-2 py-0.5 text-[10px] text-inkMuted hover:text-ink">Sửa</button>
+                <button type="button" data-attach-file="${esc(currentPath)}" class="attach-from-preview rounded border border-line bg-elevated px-2 py-0.5 text-[10px] text-inkMuted hover:text-ink">Gắn @context</button>
+              </div>
+            </div><pre class="text-neutral-300">${esc(previewContent)}</pre>`;
+        }
 
         // Terminal
         $('term-output').innerHTML = state.terminal
@@ -1095,22 +1189,45 @@ async function sendPromptStream({
           .join('');
         $('term-output').scrollTop = $('term-output').scrollHeight;
 
-        // Events
+        // Events / Audit Log
         $('ev-tokens').textContent = s.tokens.toLocaleString();
         $('ev-cost').textContent = `$${s.cost.toFixed(4)}`;
         $('ev-iters').textContent = `${s.iterations}/${s.maxIterations}`;
-        $('sse-list').innerHTML = s.events.length
-          ? s.events
-              .slice()
-              .reverse()
-              .map(
-                (ev) => `<div class="rounded-md border border-line bg-elevated p-2">
-                  <div class="flex justify-between"><span class="text-ink">${esc(ev.type)}</span><span class="text-inkFaint text-[10px]">${esc(ev.ts)}</span></div>
-                  <div class="mt-0.5 text-[10.5px] text-inkMuted break-all">${esc(JSON.stringify(ev.payload))}</div>
-                </div>`
-              )
-              .join('')
-          : '<div class="p-2 text-inkFaint font-sans">Chưa có sự kiện nào.</div>';
+        const sseBtn = $('events-mode-sse');
+        const auditBtn = $('events-mode-audit');
+        if (sseBtn && auditBtn) {
+          const isAudit = state.eventsViewMode === 'audit';
+          sseBtn.className = isAudit ? 'rounded px-2 py-0.5 text-inkMuted hover:text-ink transition' : 'rounded px-2 py-0.5 bg-hover text-ink transition';
+          auditBtn.className = isAudit ? 'rounded px-2 py-0.5 bg-hover text-ink transition' : 'rounded px-2 py-0.5 text-inkMuted hover:text-ink transition';
+        }
+        if (state.eventsViewMode === 'audit') {
+          $('sse-list').innerHTML = state.auditEntries.length
+            ? state.auditEntries
+                .map(
+                  (en) => `<div class="rounded-md border border-line bg-elevated p-2 space-y-0.5">
+                    <div class="flex justify-between gap-2">
+                      <span class="text-ink truncate">${esc(en.event || 'event')} · <span class="text-sky-300">${esc(en.tool_name || '')}</span></span>
+                      <span class="text-inkFaint text-[10px] shrink-0">${esc(String(en.timestamp || '').slice(11, 19))}</span>
+                    </div>
+                    <div class="text-[10px] text-inkMuted break-all">${esc(JSON.stringify(en.decision || en.result || en.input || {}))}</div>
+                  </div>`
+                )
+                .join('')
+            : '<div class="p-2 text-inkFaint font-sans">Chưa có bản ghi Audit Log.</div>';
+        } else {
+          $('sse-list').innerHTML = s.events.length
+            ? s.events
+                .slice()
+                .reverse()
+                .map(
+                  (ev) => `<div class="rounded-md border border-line bg-elevated p-2">
+                    <div class="flex justify-between"><span class="text-ink">${esc(ev.type)}</span><span class="text-inkFaint text-[10px]">${esc(ev.ts)}</span></div>
+                    <div class="mt-0.5 text-[10.5px] text-inkMuted break-all">${esc(JSON.stringify(ev.payload))}</div>
+                  </div>`
+                )
+                .join('')
+            : '<div class="p-2 text-inkFaint font-sans">Chưa có sự kiện nào.</div>';
+        }
       }
 
       function switchPanelTab(tab) {
@@ -1285,6 +1402,24 @@ async function sendPromptStream({
         });
       }
 
+      function playNotificationChime(kind = 'done') {
+        if (!state.settings || !state.settings.sound) return;
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          const ctx = new AudioCtx();
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = kind === 'approval' ? 660 : 520;
+          gain.gain.value = 0.04;
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.14);
+        } catch (_) {}
+      }
+
       function mergeServerSession(localSess, serverSess) {
         if (!serverSess) return;
         const openById = new Map((localSess.items || []).map((it) => [it.id, it.open]));
@@ -1294,6 +1429,10 @@ async function sendPromptStream({
         if (typeof serverSess.iterations === 'number') localSess.iterations = serverSess.iterations;
         if (typeof serverSess.maxIterations === 'number') localSess.maxIterations = serverSess.maxIterations;
         if (serverSess.gateStatus) localSess.gateStatus = serverSess.gateStatus;
+        if (serverSess.runtimeMode) localSess.runtimeMode = serverSess.runtimeMode;
+        if (Object.prototype.hasOwnProperty.call(serverSess, 'worktreeBranch')) {
+          localSess.worktreeBranch = serverSess.worktreeBranch || null;
+        }
         if (Array.isArray(serverSess.plan)) localSess.plan = serverSess.plan;
         if (Array.isArray(serverSess.diffs)) localSess.diffs = serverSess.diffs;
         if (Array.isArray(serverSess.events)) localSess.events = serverSess.events;
@@ -1372,6 +1511,8 @@ async function sendPromptStream({
 
               if (evType === 'agent.start') {
                 if (p.title) s.title = p.title;
+                if (p.runtimeMode) s.runtimeMode = p.runtimeMode;
+                if (Object.prototype.hasOwnProperty.call(p, 'worktreeBranch')) s.worktreeBranch = p.worktreeBranch || null;
                 if (p.userItem && p.userItem.id) userItem.id = p.userItem.id;
               } else if (evType === 'agent.turn_started') {
                 if (typeof p.iteration === 'number') s.iterations = p.iteration;
@@ -1407,10 +1548,16 @@ async function sendPromptStream({
                     kind: 'approval',
                     tool: p.tool || 'run_shell',
                     command: p.command || '',
+                    riskLevel: p.riskLevel || 'low',
+                    riskReason: p.riskReason || '',
                     decision: null,
                   };
                   s.items.push(apItem);
+                } else {
+                  if (p.riskLevel) apItem.riskLevel = p.riskLevel;
+                  if (p.riskReason) apItem.riskReason = p.riskReason;
                 }
+                playNotificationChime('approval');
                 state.pendingApproval = {
                   id: apId,
                   resolve: (dec) => {
@@ -1446,13 +1593,19 @@ async function sendPromptStream({
               } else if (evType === 'verification.completed') {
                 if (p.gateStatus) s.gateStatus = p.gateStatus;
                 if (p.item && !s.items.some((x) => x.id === p.item.id)) s.items.push(p.item);
+              } else if (evType === 'session.title_updated' && p.title) {
+                s.title = p.title;
               } else if (evType === 'agent.done') {
                 if (activeAssistant) activeAssistant.streaming = false;
+                if (p.title) s.title = p.title;
+                if (p.runtimeMode) s.runtimeMode = p.runtimeMode;
+                if (Object.prototype.hasOwnProperty.call(p, 'worktreeBranch')) s.worktreeBranch = p.worktreeBranch || null;
                 if (typeof p.tokens === 'number') s.tokens = p.tokens;
                 if (typeof p.cost === 'number') s.cost = p.cost;
                 if (typeof p.iterations === 'number') s.iterations = p.iterations;
                 if (p.gateStatus) s.gateStatus = p.gateStatus;
                 if (Array.isArray(p.diffs)) s.diffs = p.diffs;
+                playNotificationChime('done');
               } else if (evType === 'agent.error') {
                 if (activeAssistant) activeAssistant.streaming = false;
                 s.items.push({ id: uid('sys'), kind: 'system', text: `Lỗi: ${p.error || 'Unknown error'}` });
@@ -2152,9 +2305,12 @@ async function sendPromptStream({
                   <label class="space-y-1"><span class="text-[11px] text-inkMuted">Branch prefix</span><input type="text" data-sfield="worktreePrefix" value="${esc(d.worktreePrefix)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
                 </div>` : ''}
               ${d.runtimeMode==='docker' ? `
-                <div class="grid gap-3 pt-2 sm:grid-cols-2">
-                  <label class="space-y-1"><span class="text-[11px] text-inkMuted">CPU limit</span><input type="text" data-sfield="dockerCpu" value="${esc(d.dockerCpu)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
-                  <label class="space-y-1"><span class="text-[11px] text-inkMuted">Memory limit</span><input type="text" data-sfield="dockerMem" value="${esc(d.dockerMem)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
+                <div class="space-y-2.5 pt-2">
+                  <label class="block space-y-1"><span class="text-[11px] text-inkMuted">Docker Image</span><input type="text" data-sfield="dockerImage" value="${esc(d.dockerImage || 'python:3.12-slim')}" placeholder="python:3.12-slim" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
+                  <div class="grid gap-3 sm:grid-cols-2">
+                    <label class="space-y-1"><span class="text-[11px] text-inkMuted">CPU limit</span><input type="text" data-sfield="dockerCpu" value="${esc(d.dockerCpu)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
+                    <label class="space-y-1"><span class="text-[11px] text-inkMuted">Memory limit</span><input type="text" data-sfield="dockerMem" value="${esc(d.dockerMem)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
+                  </div>
                 </div>` : ''}
             </div>`;
         } else if (tab === 'integrations') {
@@ -2511,18 +2667,113 @@ async function sendPromptStream({
           switchPanelTab(tab);
           if (tab === 'changes') refreshDiffsFromBackend();
           if (tab === 'files' && state.selectedFile) loadWorkspaceFile(state.selectedFile);
+          if (tab === 'events' && state.eventsViewMode === 'audit') loadAuditEntries();
         });
+      });
+      $('pane-changes').addEventListener('click', async (e) => {
+        const revBtn = e.target.closest('.diff-revert-btn');
+        if (revBtn) {
+          const fpath = revBtn.getAttribute('data-revert-file');
+          if (!fpath) return;
+          if (!state.backendConnected) { toast('Cần kết nối backend để revert'); return; }
+          try {
+            const res = await revertGitFile(fpath);
+            delete state.fileCache[fpath];
+            await refreshDiffsFromBackend();
+            toast(`Đã revert ${fpath} (${res.action || 'ok'})`);
+          } catch (err) {
+            toast(`Lỗi revert: ${err.message}`);
+          }
+          return;
+        }
+        if (e.target.closest('#git-commit-btn')) {
+          if (!state.backendConnected) { toast('Cần kết nối backend để commit'); return; }
+          const msgEl = $('git-commit-msg');
+          const msg = (msgEl?.value || '').trim();
+          if (!msg) { toast('Nhập commit message trước nhé'); return; }
+          try {
+            const res = await commitGitChanges(msg);
+            if (msgEl) msgEl.value = '';
+            if (res && res.branch) state.branch = res.branch;
+            await refreshDiffsFromBackend();
+            toast(`Đã commit trên ${res.branch || state.branch}`);
+          } catch (err) {
+            toast(`Lỗi commit: ${err.message}`);
+          }
+          return;
+        }
+        if (e.target.closest('#wt-merge-btn')) {
+          if (!state.backendConnected) return;
+          const s = cur();
+          try {
+            const res = await mergeSessionWorktree(s.id, true);
+            s.worktreeBranch = null;
+            s.runtimeMode = 'local';
+            await refreshDiffsFromBackend();
+            toast(`Đã merge ${res.branch} → ${res.targetBranch}`);
+          } catch (err) {
+            toast(`Lỗi merge worktree: ${err.message}`);
+          }
+          return;
+        }
+        if (e.target.closest('#wt-clean-btn')) {
+          if (!state.backendConnected) return;
+          const s = cur();
+          try {
+            await cleanupSessionWorktree(s.id);
+            s.worktreeBranch = null;
+            s.runtimeMode = 'local';
+            renderWorkspacePanel();
+            toast('Đã xóa worktree');
+          } catch (err) {
+            toast(`Lỗi xóa worktree: ${err.message}`);
+          }
+        }
       });
       $('file-tree').addEventListener('click', (e) => {
         const b = e.target.closest('.file-row');
         if (!b) return;
         state.selectedFile = b.getAttribute('data-open-file');
+        state.editingFile = false;
+        state.editingFileContent = '';
         renderWorkspacePanel();
         loadWorkspaceFile(state.selectedFile);
       });
-      $('file-preview').addEventListener('click', (e) => {
+      $('file-preview').addEventListener('click', async (e) => {
         const b = e.target.closest('.attach-from-preview');
-        if (b) attachFile(b.getAttribute('data-attach-file'));
+        if (b) { attachFile(b.getAttribute('data-attach-file')); return; }
+        if (e.target.closest('#edit-file-btn')) {
+          const p = state.selectedFile;
+          if (!p) return;
+          state.editingFile = true;
+          state.editingFileContent = String(state.fileCache[p] ?? '');
+          renderWorkspacePanel();
+          setTimeout(() => $('file-editor-ta')?.focus(), 20);
+          return;
+        }
+        if (e.target.closest('#cancel-file-btn')) {
+          state.editingFile = false;
+          state.editingFileContent = '';
+          renderWorkspacePanel();
+          return;
+        }
+        if (e.target.closest('#save-file-btn')) {
+          const p = state.selectedFile;
+          if (!p) return;
+          const content = $('file-editor-ta')?.value ?? state.editingFileContent;
+          if (!state.backendConnected) { toast('Cần kết nối backend để lưu file'); return; }
+          try {
+            await saveFileContent(p, content);
+            state.fileCache[p] = content;
+            state.editingFile = false;
+            state.editingFileContent = '';
+            renderWorkspacePanel();
+            refreshDiffsFromBackend();
+            toast(`Đã lưu ${p.split('/').pop()}`);
+          } catch (err) {
+            toast(`Lỗi lưu file: ${err.message}`);
+          }
+        }
       });
 
       // Left rail controls
@@ -2837,8 +3088,57 @@ async function sendPromptStream({
       });
 
       // Copy / Export / Events
-      $('copy-sse-btn').addEventListener('click', () => copyText(JSON.stringify(cur().events, null, 2), 'Đã copy SSE JSON'));
-      $('clear-sse-btn').addEventListener('click', () => { cur().events = []; renderWorkspacePanel(); toast('Đã xóa log'); });
+      async function loadAuditEntries() {
+        if (!state.backendConnected) {
+          state.auditEntries = [];
+          renderWorkspacePanel();
+          return;
+        }
+        try {
+          const res = await fetchAuditLog(100);
+          state.auditEntries = Array.isArray(res && res.entries) ? res.entries : [];
+          renderWorkspacePanel();
+        } catch (err) {
+          toast(`Lỗi tải Audit Log: ${err.message}`);
+        }
+      }
+      $('events-mode-sse')?.addEventListener('click', () => {
+        state.eventsViewMode = 'sse';
+        renderWorkspacePanel();
+      });
+      $('events-mode-audit')?.addEventListener('click', () => {
+        state.eventsViewMode = 'audit';
+        renderWorkspacePanel();
+        loadAuditEntries();
+      });
+      $('copy-sse-btn').addEventListener('click', () => {
+        if (state.eventsViewMode === 'audit') {
+          copyText(JSON.stringify(state.auditEntries, null, 2), 'Đã copy Audit JSON');
+        } else {
+          copyText(JSON.stringify(cur().events, null, 2), 'Đã copy SSE JSON');
+        }
+      });
+      $('clear-sse-btn').addEventListener('click', async () => {
+        if (state.eventsViewMode === 'audit') {
+          if (state.backendConnected) {
+            try {
+              await clearAuditLog();
+              state.auditEntries = [];
+              renderWorkspacePanel();
+              toast('Đã xóa Audit Log');
+            } catch (err) {
+              toast(`Lỗi xóa Audit Log: ${err.message}`);
+            }
+          } else {
+            state.auditEntries = [];
+            renderWorkspacePanel();
+          }
+          return;
+        }
+        cur().events = [];
+        renderWorkspacePanel();
+        toast('Đã xóa log');
+      });
       $('copy-api-btn').addEventListener('click', () => copyText($('api-code').textContent, 'Đã copy FastAPI code'));
       $('export-session-btn').addEventListener('click', () => {
         const s = cur();

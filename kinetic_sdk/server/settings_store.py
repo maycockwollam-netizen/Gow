@@ -49,6 +49,7 @@ DEFAULT_SETTINGS_BUNDLE: dict[str, Any] = {
         "runtimeMode": "local",
         "worktreeBase": "main",
         "worktreePrefix": "gow/",
+        "dockerImage": "python:3.12-slim",
         "dockerCpu": "2",
         "dockerMem": "4g",
     },

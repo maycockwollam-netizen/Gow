@@ -818,3 +818,249 @@ def test_settings_test_llm_endpoint(tmp_path: Path) -> None:
 
     asyncio.run(exercise())
 
+
+# --- Đợt 2 runtime, security analyzer, audit log & git actions tests -----
+
+
+def test_file_write_and_git_revert_commit(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    app = create_app(cfg)
+
+    async def exercise() -> None:
+        # Protected / traversal writes rejected with 403
+        st, _, _ = await _asgi_request(
+            app, "PUT", "/api/files/content", json_body={"path": "../escape.txt", "content": "no"}
+        )
+        assert st == 403
+        st, _, _ = await _asgi_request(
+            app, "PUT", "/api/files/content", json_body={"path": ".git/config", "content": "no"}
+        )
+        assert st == 403
+
+        # Valid write modifies tracked file and creates untracked file
+        st, _, body = await _asgi_request(
+            app,
+            "PUT",
+            "/api/files/content",
+            json_body={"path": "hello.py", "content": "def greet():\n    return 'edited'\n"},
+        )
+        assert st == 200 and json.loads(body)["saved"] is True
+        assert "edited" in (tmp_path / "hello.py").read_text(encoding="utf-8")
+
+        st, _, _ = await _asgi_request(
+            app,
+            "PUT",
+            "/api/files/content",
+            json_body={"path": "temp_note.txt", "content": "temporary"},
+        )
+        assert st == 200 and (tmp_path / "temp_note.txt").is_file()
+
+        # Revert tracked restores original; revert untracked deletes file
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/git/revert", json_body={"path": "hello.py"}
+        )
+        assert st == 200 and json.loads(body)["action"] == "checkout"
+        assert "'hi'" in (tmp_path / "hello.py").read_text(encoding="utf-8")
+
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/git/revert", json_body={"path": "temp_note.txt"}
+        )
+        assert st == 200 and json.loads(body)["action"] == "deleted"
+        assert not (tmp_path / "temp_note.txt").exists()
+
+        # Commit flow with configured git identity
+        st, _, _ = await _asgi_request(
+            app,
+            "PUT",
+            "/api/settings",
+            json_body={"settings": {"gitName": "Web Author", "gitEmail": "web@gow.local"}},
+        )
+        assert st == 200
+        st, _, _ = await _asgi_request(
+            app,
+            "PUT",
+            "/api/files/content",
+            json_body={"path": "hello.py", "content": "def greet():\n    return 'committed'\n"},
+        )
+        assert st == 200
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/git/commit", json_body={"message": "feat: update greet"}
+        )
+        assert st == 200 and json.loads(body)["committed"] is True
+
+        st, _, body = await _asgi_request(app, "GET", "/api/diffs")
+        assert st == 200 and json.loads(body)["diffs"] == []
+
+        log_author = subprocess.run(
+            ["git", "log", "-1", "--format=%an <%ae>"],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        assert log_author == "Web Author <web@gow.local>"
+
+    asyncio.run(exercise())
+
+
+def test_runtime_manager_worktree_merge_and_docker(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import RuntimeManager, create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    assert cfg.state_dir is not None
+    rm = RuntimeManager(tmp_path, cfg.state_dir)
+
+    # Docker validation: valid image accepted, unsafe image falls back to local
+    ok_ctx = rm.prepare_for_session(
+        "s_doc_ok", {"runtimeMode": "docker", "dockerImage": "python:3.12-slim"}
+    )
+    assert ok_ctx.mode == "docker" and ok_ctx.docker_image == "python:3.12-slim"
+
+    bad_ctx = rm.prepare_for_session(
+        "s_doc_bad", {"runtimeMode": "docker", "dockerImage": "bad;rm -rf /"}
+    )
+    assert bad_ctx.mode == "local" and bad_ctx.docker_image is None
+
+    # Worktree isolation + API merge & cleanup
+    wt_ctx = rm.prepare_for_session(
+        "s_wt1", {"runtimeMode": "worktree", "worktreeBase": "main", "worktreePrefix": "gow/"}
+    )
+    assert wt_ctx.mode == "worktree"
+    assert wt_ctx.worktree_path is not None
+    assert wt_ctx.branch == "gow/s_wt1"
+
+    (wt_ctx.worktree_path / "wt_only.txt").write_text("from worktree\n", encoding="utf-8")
+    assert not (tmp_path / "wt_only.txt").exists()
+
+    app = create_app(cfg)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/sessions/s_wt1/worktree/merge",
+            json_body={"deleteAfter": True},
+        )
+        assert st == 200
+        merged = json.loads(body)
+        assert merged["merged"] is True and merged["cleaned"] is True
+        assert (tmp_path / "wt_only.txt").read_text(encoding="utf-8") == "from worktree\n"
+        assert not wt_ctx.worktree_path.exists()
+
+    asyncio.run(exercise())
+
+
+def test_security_analyzer_and_risk_classification() -> None:
+    from kinetic_sdk.server.session_manager import classify_tool_risk
+
+    level, reason = classify_tool_risk("run_shell", {"command": "rm -rf /tmp/x"})
+    assert level == "high" and "rm -rf" in reason
+
+    tools = {"run_shell", "file_editor", "git", "glob"}
+
+    llm_risk = WebServerPermissionPolicy(
+        mode="build", policy="auto", allowed_tools=tools, security_analyzer="llm_risk"
+    )
+    dec_high = llm_risk.check("run_shell", {"command": "rm -rf /tmp/x"})
+    assert dec_high.allowed is True and dec_high.requires_confirmation is True
+    dec_ok = llm_risk.check("run_shell", {"command": "pytest -q"})
+    assert dec_ok.allowed is True and dec_ok.requires_confirmation is False
+
+    strict = WebServerPermissionPolicy(
+        mode="build", policy="auto", allowed_tools=tools, security_analyzer="strict"
+    )
+    dec_env = strict.check("file_editor", {"action": "create", "path": ".env"})
+    assert dec_env.allowed is True and dec_env.requires_confirmation is True
+    dec_commit = strict.check("git", {"action": "commit", "message": "x"})
+    assert dec_commit.allowed is True and dec_commit.requires_confirmation is True
+
+    none_policy = WebServerPermissionPolicy(
+        mode="build", policy="auto", allowed_tools=tools, security_analyzer="none"
+    )
+    dec_none = none_policy.check("run_shell", {"command": "rm -rf /tmp/x"})
+    assert dec_none.allowed is True and dec_none.requires_confirmation is False
+
+
+def test_audit_logger_and_api_endpoints(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        return MockLLMClient(
+            [
+                tool_response(call_id="c_audit", name="glob", arguments={"pattern": "*.py"}),
+                text_response("Audit recorded."),
+            ]
+        )
+
+    app = create_app(cfg, llm_factory=factory)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(app, "POST", "/api/sessions", json_body={"title": "Audit"})
+        assert st == 201
+        sid = json.loads(body)["id"]
+
+        st, _, _ = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/events",
+            json_body={"prompt": "list py files", "mode": "build", "policy": "auto"},
+        )
+        assert st == 200
+
+        st, _, body = await _asgi_request(app, "GET", "/api/audit")
+        assert st == 200
+        entries = json.loads(body)["entries"]
+        events = {e.get("event") for e in entries}
+        assert "tool_call" in events and "tool_result" in events
+
+        st, _, body = await _asgi_request(app, "DELETE", "/api/audit")
+        assert st == 200 and json.loads(body)["count"] == 0
+
+        st, _, body = await _asgi_request(app, "GET", "/api/audit")
+        assert st == 200 and json.loads(body)["entries"] == []
+
+    asyncio.run(exercise())
+
+
+def test_auto_title_generation_event(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    store = SettingsStore(cfg.state_dir / "settings.json")  # type: ignore[operator]
+    store.update({"settings": {"titleModel": "gpt-4o-mini"}})
+
+    call_idx = 0
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return MockLLMClient([text_response("Done fixing retry loop.")])
+        return MockLLMClient([text_response('"Fix retry loop"')])
+
+    mgr = SessionManager(cfg, store, llm_factory=factory)
+    sess = mgr.create_session("Phiên mới")
+
+    async def exercise() -> list[dict[str, Any]]:
+        frames: list[dict[str, Any]] = []
+        async for chunk in mgr.stream_prompt(
+            sess.id, prompt="Please fix the retry loop cancellation bug", mode="build", policy="auto"
+        ):
+            frames.extend(_parse_sse_frames(chunk.encode("utf-8")))
+        return frames
+
+    frames = asyncio.run(exercise())
+    title_ev = [f for f in frames if f["type"] == "session.title_updated"]
+    assert title_ev and title_ev[0]["payload"]["title"] == "Fix retry loop"
+    assert sess.title == "Fix retry loop"
+
+

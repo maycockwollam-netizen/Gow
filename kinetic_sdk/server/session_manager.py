@@ -30,9 +30,15 @@ from kinetic_sdk.hooks import HookContext, HookPoint, HookRegistry, HookResult
 from kinetic_sdk.llm import AsyncLLMClient, LLMClient
 from kinetic_sdk.memory import JsonFileMemory, MemoryError, MemoryTool
 from kinetic_sdk.secret import DictSecretProvider, EnvSecretProvider, SecretRegistry
-from kinetic_sdk.security import PermissionDecision, PermissionPolicy, redact_secrets
+from kinetic_sdk.security import (
+    JSONLAuditLogger,
+    PermissionDecision,
+    PermissionPolicy,
+    redact_secrets,
+)
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.mcp_manager import MCPManager
+from kinetic_sdk.server.runtime_manager import RuntimeManager
 from kinetic_sdk.server.settings_store import SettingsStore
 from kinetic_sdk.server.workspace_ops import get_git_diffs, read_workspace_file
 from kinetic_sdk.subagent import AsyncDelegateTool, SubagentSpec
@@ -49,6 +55,64 @@ MUTATING_GIT_ACTIONS = frozenset({"add", "commit", "push", "pull", "checkout", "
 IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 _UPLOAD_ID_RE = re.compile(r"^up_[0-9a-f]{8,32}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_HIGH_RISK_SHELL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b", re.IGNORECASE), "Recursive forced delete (rm -rf)"),
+    (re.compile(r"\bsudo\b", re.IGNORECASE), "Privilege escalation (sudo)"),
+    (re.compile(r"\bcurl\b[^|]*\|\s*(sh|bash)\b", re.IGNORECASE), "Piped remote script execution"),
+    (re.compile(r"\bwget\b[^|]*\|\s*(sh|bash)\b", re.IGNORECASE), "Piped remote script execution"),
+    (re.compile(r"\bchmod\s+777\b", re.IGNORECASE), "World-writable permission change"),
+    (re.compile(r"\bmkfs\b", re.IGNORECASE), "Filesystem format command"),
+    (re.compile(r"\bdd\s+if=", re.IGNORECASE), "Raw block device write"),
+    (re.compile(r"\bgit\s+push\b.*(--force|-f)\b", re.IGNORECASE), "Force push to git remote"),
+    (re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE), "Destructive git reset --hard"),
+    (re.compile(r">\s*/etc/", re.IGNORECASE), "Write to /etc/"),
+    (re.compile(r":\(\)\s*\{"), "Potential fork bomb"),
+)
+_SENSITIVE_PATH_TOKENS = (".env", ".git/", "id_rsa", "authorized_keys", "/etc/")
+
+
+def classify_tool_risk(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, str]:
+    """Classify a tool invocation into ``(level, reason)`` where level is low/medium/high."""
+    if tool_name == "run_shell":
+        cmd = str(tool_input.get("command") or "")
+        for pat, desc in _HIGH_RISK_SHELL_PATTERNS:
+            if pat.search(cmd):
+                return "high", desc
+        return "medium", "Shell command execution"
+
+    if tool_name == "file_editor":
+        action = str(tool_input.get("action") or "view").lower()
+        path = str(tool_input.get("path") or "").lower()
+        if action == "view":
+            return "low", "Read-only file view"
+        if any(tok in path for tok in _SENSITIVE_PATH_TOKENS):
+            return "high", f"Editing sensitive file ({path})"
+        return "medium", "Workspace file modification"
+
+    if tool_name == "apply_patch":
+        patch = str(tool_input.get("patch") or "").lower()
+        if any(tok in patch for tok in _SENSITIVE_PATH_TOKENS):
+            return "high", "Patch touches sensitive file"
+        return "medium", "Unified diff patch application"
+
+    if tool_name == "git":
+        action = str(tool_input.get("action") or "").lower()
+        if action in ("push", "reset") or tool_input.get("force"):
+            return "high", f"Git {action or 'operation'} affects shared or committed history"
+        if action in ("commit", "checkout", "pull", "add", "branch"):
+            return "medium", f"Git {action} operation"
+        return "low", "Read-only git query"
+
+    if tool_name in ("glob", "grep"):
+        return "low", "Read-only search"
+
+    if tool_name == "memory":
+        action = str(tool_input.get("action") or "search").lower()
+        if action in ("store", "clear"):
+            return "medium", f"Memory {action} operation"
+        return "low", "Read-only memory lookup"
+
+    return "low", "Standard tool call"
 
 
 def _now_ts() -> str:
@@ -64,7 +128,7 @@ def _uid(prefix: str) -> str:
 
 
 class WebServerPermissionPolicy(PermissionPolicy):
-    """Policy aligning Gow web UI mode (build/plan/review), MCP scopes, and policy (ask/auto)."""
+    """Policy aligning Gow web UI mode, MCP scopes, security analyzer, and ask/auto policy."""
 
     def __init__(
         self,
@@ -73,11 +137,13 @@ class WebServerPermissionPolicy(PermissionPolicy):
         policy: str = "ask",
         allowed_tools: set[str] | frozenset[str] | None = None,
         mcp_tool_scopes: dict[str, str] | None = None,
+        security_analyzer: str = "llm_risk",
     ) -> None:
         self.mode = mode
         self.policy = policy
         self.allowed_tools = frozenset(allowed_tools or ())
         self.mcp_tool_scopes: dict[str, str] = dict(mcp_tool_scopes or {})
+        self.security_analyzer = (security_analyzer or "llm_risk").strip().lower()
 
     def check(self, tool_name: str, tool_input: dict[str, Any]) -> PermissionDecision:
         if tool_name not in self.allowed_tools:
@@ -95,6 +161,12 @@ class WebServerPermissionPolicy(PermissionPolicy):
                     reason=f"MCP tool {tool_name!r} (scope={mcp_scope!r}) is disabled in {self.mode!r} mode",
                 )
             if self.policy == "auto" or is_read_only:
+                if self.security_analyzer == "strict" and not is_read_only:
+                    return PermissionDecision(
+                        allowed=True,
+                        reason=f"Strict security analyzer requires confirmation for MCP {tool_name!r}",
+                        requires_confirmation=True,
+                    )
                 return PermissionDecision(allowed=True, reason=f"MCP tool allowed (scope={mcp_scope})")
             return PermissionDecision(
                 allowed=True,
@@ -117,6 +189,38 @@ class WebServerPermissionPolicy(PermissionPolicy):
                 return PermissionDecision(
                     allowed=False,
                     reason=f"memory writes are disabled in {self.mode!r} mode",
+                )
+
+        risk_level, risk_reason = classify_tool_risk(tool_name, tool_input)
+        if self.security_analyzer in ("llm_risk", "strict") and risk_level == "high":
+            return PermissionDecision(
+                allowed=True,
+                reason=f"High risk operation requires confirmation: {risk_reason}",
+                requires_confirmation=True,
+            )
+        if self.security_analyzer == "strict":
+            if (
+                tool_name == "file_editor"
+                and str(tool_input.get("action") or "view").lower() != "view"
+                and any(
+                    tok in str(tool_input.get("path") or "").lower()
+                    for tok in _SENSITIVE_PATH_TOKENS
+                )
+            ):
+                return PermissionDecision(
+                    allowed=True,
+                    reason=f"Strict security analyzer requires confirmation: {risk_reason}",
+                    requires_confirmation=True,
+                )
+            if tool_name == "git" and str(tool_input.get("action") or "").lower() in (
+                "commit",
+                "push",
+                "checkout",
+            ):
+                return PermissionDecision(
+                    allowed=True,
+                    reason=f"Strict security analyzer requires confirmation: {risk_reason}",
+                    requires_confirmation=True,
                 )
 
         if self.policy == "auto":
@@ -170,6 +274,9 @@ class SessionRecord:
     iterations: int = 0
     max_iterations: int = 20
     gate_status: str = "IDLE"
+    runtime_mode: str = "local"
+    worktree_branch: str | None = None
+    worktree_path: str | None = None
     plan: list[dict[str, str]] = field(default_factory=list)
     diffs: list[dict[str, Any]] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
@@ -186,6 +293,8 @@ class SessionRecord:
             "iterations": self.iterations,
             "maxIterations": self.max_iterations,
             "gateStatus": self.gate_status,
+            "runtimeMode": self.runtime_mode,
+            "worktreeBranch": self.worktree_branch,
             "plan": copy.deepcopy(self.plan),
             "diffs": copy.deepcopy(self.diffs),
             "events": copy.deepcopy(self.events[-200:]),
@@ -194,6 +303,7 @@ class SessionRecord:
 
     def to_persisted(self) -> dict[str, Any]:
         data = self.to_dict()
+        data["worktreePath"] = self.worktree_path
         data["messages"] = copy.deepcopy(self.conversation.messages[-100:])
         return data
 
@@ -202,6 +312,8 @@ class SessionRecord:
         conv = ConversationState()
         if isinstance(raw.get("messages"), list):
             conv.messages = [m for m in raw["messages"] if isinstance(m, dict)]
+        wt_branch = raw.get("worktreeBranch")
+        wt_path = raw.get("worktreePath")
         return cls(
             id=str(raw.get("id") or _uid("s")),
             title=str(raw.get("title") or "Phiên mới"),
@@ -211,6 +323,9 @@ class SessionRecord:
             iterations=int(raw.get("iterations") or 0),
             max_iterations=int(raw.get("maxIterations") or 20),
             gate_status=str(raw.get("gateStatus") or "IDLE"),
+            runtime_mode=str(raw.get("runtimeMode") or "local"),
+            worktree_branch=str(wt_branch) if wt_branch else None,
+            worktree_path=str(wt_path) if wt_path else None,
             plan=list(raw.get("plan") or []),
             diffs=list(raw.get("diffs") or []),
             events=list(raw.get("events") or []),
@@ -332,6 +447,8 @@ class SessionManager:
         self._sessions_path = self._state_dir / "sessions.json"
         self._uploads_dir = self._state_dir / "uploads"
         self._memory_path = self._state_dir / "memory.json"
+        self._audit_path = self._state_dir / "audit.jsonl"
+        self._runtime_manager = RuntimeManager(self.config.workspace_root, self._state_dir)
         self._mcp_manager = MCPManager()
         self._memory: JsonFileMemory | None = None
         self._sessions: dict[str, SessionRecord] = {}
@@ -538,6 +655,10 @@ class SessionManager:
 
     def delete_session(self, session_id: str) -> bool:
         self.cancel_run(session_id)
+        try:
+            self._runtime_manager.cleanup_worktree(session_id)
+        except Exception:  # noqa: BLE001 - best-effort cleanup
+            pass
         with self._lock:
             existed = session_id in self._sessions
             if existed:
@@ -545,6 +666,140 @@ class SessionManager:
         if existed:
             self._persist_sessions()
         return existed
+
+    # --- audit log -----------------------------------------------------
+
+    def get_audit_log(self, limit: int = 100) -> list[dict[str, Any]]:
+        """Return up to *limit* newest JSONL audit records."""
+        if not self._audit_path.is_file():
+            return []
+        entries: list[dict[str, Any]] = []
+        try:
+            lines = self._audit_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        for raw in reversed(lines):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                entries.append(obj)
+                if len(entries) >= limit:
+                    break
+        return entries
+
+    def clear_audit_log(self) -> dict[str, Any]:
+        """Clear the persisted JSONL audit log."""
+        try:
+            self._audit_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {"ok": True, "count": 0}
+
+    # --- worktree actions ----------------------------------------------
+
+    def merge_session_worktree(
+        self, session_id: str, *, delete_after: bool = False
+    ) -> dict[str, Any]:
+        git_env = self.settings_store.get_git_env()
+        result = self._runtime_manager.merge_worktree(
+            session_id,
+            delete_after=delete_after,
+            env=git_env or None,
+        )
+        rec = self.get_session(session_id)
+        if rec is not None:
+            if delete_after:
+                rec.worktree_branch = None
+                rec.worktree_path = None
+                rec.runtime_mode = "local"
+            rec.diffs = get_git_diffs(self.config.workspace_root)
+            rec.updated_at = _now_iso()
+            self._persist_sessions()
+        return result
+
+    def cleanup_session_worktree(self, session_id: str) -> dict[str, Any]:
+        result = self._runtime_manager.cleanup_worktree(session_id)
+        rec = self.get_session(session_id)
+        if rec is not None:
+            rec.worktree_branch = None
+            rec.worktree_path = None
+            rec.runtime_mode = "local"
+            rec.updated_at = _now_iso()
+            self._persist_sessions()
+        return result
+
+    # --- auto title generation -----------------------------------------
+
+    async def _maybe_generate_title(
+        self,
+        rec: SessionRecord,
+        prompt: str,
+        settings: dict[str, Any],
+        *,
+        is_demo: bool,
+    ) -> str | None:
+        if is_demo:
+            return None
+        user_count = sum(1 for it in rec.items if it.get("kind") == "user")
+        if user_count != 1:
+            return None
+        tm = str(settings.get("titleModel") or "auto").strip()
+        if not tm or tm == "auto":
+            t_model, t_key, t_base = self.settings_store.resolve_llm_config()
+        else:
+            t_model, t_key, t_base = self.settings_store.resolve_llm_config_for_model(tm)
+
+        client: AsyncLLMClient | LLMClient
+        if self._llm_factory is not None:
+            client = self._llm_factory(t_model, t_key, t_base)
+        else:
+            has_credentials = bool(t_key or t_model.startswith("ollama/") or t_base)
+            if not (has_credentials and _litellm_available()):
+                return None
+            from kinetic_sdk.llm import AsyncLiteLLMClient
+
+            client = AsyncLiteLLMClient(
+                model=t_model, api_key=t_key, api_base=t_base, timeout=10.0
+            )
+
+        title_prompt = (
+            "Generate a short 3-6 word title (no quotes, same language as user) "
+            "for this request:\n"
+            + prompt[:400]
+        )
+        try:
+            if isinstance(client, AsyncLLMClient):
+                resp = await asyncio.wait_for(
+                    client.chat([{"role": "user", "content": title_prompt}], max_tokens=24),
+                    timeout=8.0,
+                )
+            else:
+                resp = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        client.chat,
+                        [{"role": "user", "content": title_prompt}],
+                        None,
+                        None,
+                        max_tokens=24,
+                    ),
+                    timeout=8.0,
+                )
+            raw_title = (resp.content or "").strip()
+            first_line = raw_title.splitlines()[0].strip() if raw_title else ""
+            cleaned = first_line.strip(" \"'`.,:;!?")
+            if not cleaned:
+                return None
+            if len(cleaned) > 60:
+                cleaned = cleaned[:57].rstrip() + "…"
+            rec.title = cleaned
+            return cleaned
+        except Exception:  # noqa: BLE001 - title generation must never fail a run
+            return None
 
     def _build_context_manager(
         self,
@@ -784,8 +1039,10 @@ class SessionManager:
         is_demo: bool = False,
         memory_provider: JsonFileMemory | None = None,
         extra_tools: list[Tool] | None = None,
+        workspace_root: Path | None = None,
+        docker_image: str | None = None,
     ) -> tuple[list[Tool], set[str]]:
-        ws = LocalWorkspace(self.config.workspace_root)
+        ws = LocalWorkspace(workspace_root or self.config.workspace_root)
         secret_map = self.settings_store.get_secret_map()
         secret_registry = SecretRegistry(
             ([DictSecretProvider(secret_map)] if secret_map else []) + [EnvSecretProvider()]
@@ -805,6 +1062,7 @@ class SessionManager:
             tools.append(
                 TerminalTool(
                     ws.root_path,
+                    image=docker_image,
                     timeout_seconds=self.config.terminal_timeout_seconds,
                     env=runtime_env or None,
                 )
@@ -955,6 +1213,23 @@ class SessionManager:
                     yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             return
 
+        rt_ctx = await asyncio.to_thread(
+            self._runtime_manager.prepare_for_session, session_id, settings
+        )
+        rec.runtime_mode = rt_ctx.mode
+        rec.worktree_branch = rt_ctx.branch
+        rec.worktree_path = str(rt_ctx.worktree_path) if rt_ctx.worktree_path else None
+        active_ws_root = rt_ctx.workspace_root
+        if rt_ctx.note:
+            push(
+                "runtime.ready",
+                {
+                    "mode": rt_ctx.mode,
+                    "branch": rt_ctx.branch,
+                    "note": rt_ctx.note,
+                },
+            )
+
         memory_provider = self._get_memory_provider()
         mcp_entries = raw_bundle.get("mcpServers", [])
         secret_map = self.settings_store.get_secret_map()
@@ -972,12 +1247,16 @@ class SessionManager:
             is_demo=is_demo,
             memory_provider=memory_provider,
             extra_tools=mcp_tools,
+            workspace_root=active_ws_root,
+            docker_image=rt_ctx.docker_image,
         )
+        security_analyzer = str(settings.get("securityAnalyzer") or "llm_risk").strip().lower()
         perm_policy = WebServerPermissionPolicy(
             mode=effective_mode,
             policy=effective_policy,
             allowed_tools=allowed_names,
             mcp_tool_scopes=mcp_scopes,
+            security_analyzer=security_analyzer,
         )
 
         # Configure optional TestGateVerifier for build mode with live LLM
@@ -996,7 +1275,7 @@ class SessionManager:
                 if part.strip()
             ]
             if cmds:
-                verifier = TestGateVerifier(cmds, root=str(self.config.workspace_root))
+                verifier = TestGateVerifier(cmds, root=str(active_ws_root))
 
         # Optional RunBudget
         run_budget: RunBudget | None = None
@@ -1100,6 +1379,7 @@ class SessionManager:
             tname = ctx.tool_name or "run_shell"
             tinput = dict(ctx.tool_input or {})
             cmd = str(tinput.get("command") or tinput.get("action") or json.dumps(tinput))
+            risk_level, risk_reason = classify_tool_risk(tname, tinput)
             approval_id = _uid("ap")
             loop = asyncio.get_running_loop()
             fut: asyncio.Future[bool] = loop.create_future()
@@ -1119,6 +1399,8 @@ class SessionManager:
                 "tool": tname,
                 "command": cmd,
                 "decision": None,
+                "riskLevel": risk_level,
+                "riskReason": risk_reason,
             }
             rec.items.append(approval_item)
             push(
@@ -1128,6 +1410,8 @@ class SessionManager:
                     "tool": tname,
                     "command": cmd,
                     "input": tinput,
+                    "riskLevel": risk_level,
+                    "riskReason": risk_reason,
                 },
             )
             try:
@@ -1230,6 +1514,9 @@ class SessionManager:
             event_bus=event_bus,
         )
 
+        self._audit_path.parent.mkdir(parents=True, exist_ok=True)
+        audit_logger = JSONLAuditLogger(self._audit_path)
+
         agent = AsyncAgent(
             llm=llm,
             tools=tools,
@@ -1239,6 +1526,7 @@ class SessionManager:
             context_manager=ctx_mgr,
             memory=memory_provider,
             permission_policy=perm_policy,
+            audit_logger=audit_logger,
             max_iterations=rec.max_iterations,
             run_budget=run_budget,
             answer_verifier=verifier,
@@ -1258,6 +1546,8 @@ class SessionManager:
                 "model": resolved_model,
                 "policy": effective_policy,
                 "demo": is_demo,
+                "runtimeMode": rt_ctx.mode,
+                "worktreeBranch": rt_ctx.branch,
                 "userItem": user_item,
                 "title": rec.title,
             },
@@ -1320,17 +1610,24 @@ class SessionManager:
                     rec.items.append(tg_item)
                     push("verification.completed", {"gateStatus": rec.gate_status, "item": tg_item})
 
-                rec.diffs = get_git_diffs(self.config.workspace_root)
+                new_title = await self._maybe_generate_title(rec, prompt, settings, is_demo=is_demo)
+                if new_title:
+                    push("session.title_updated", {"sessionId": session_id, "title": new_title})
+
+                rec.diffs = get_git_diffs(active_ws_root)
                 rec.updated_at = _now_iso()
                 push(
                     "agent.done",
                     {
                         "sessionId": session_id,
+                        "title": rec.title,
                         "finalText": assistant_item["text"],
                         "tokens": rec.tokens,
                         "cost": round(rec.cost, 6),
                         "iterations": rec.iterations,
                         "gateStatus": rec.gate_status,
+                        "runtimeMode": rt_ctx.mode,
+                        "worktreeBranch": rt_ctx.branch,
                         "diffs": rec.diffs,
                         "demo": is_demo,
                     },

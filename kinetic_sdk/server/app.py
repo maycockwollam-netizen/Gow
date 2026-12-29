@@ -24,11 +24,14 @@ from kinetic_sdk.server.session_manager import (
 from kinetic_sdk.server.settings_store import SettingsStore
 from kinetic_sdk.server.workspace_ops import (
     PathTraversalError,
+    commit_workspace_changes,
     get_git_diffs,
     get_workspace_info,
     list_workspace_files,
     read_workspace_file,
+    revert_workspace_file,
     run_terminal_command,
+    write_workspace_file,
 )
 
 
@@ -68,6 +71,24 @@ class UploadRequest(BaseModel):
     filename: str = Field(..., min_length=1)
     contentBase64: str = Field(..., min_length=1)
     mediaType: str = ""
+
+
+class WriteFileRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+    content: str = ""
+
+
+class GitRevertRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+
+
+class GitCommitRequest(BaseModel):
+    message: str = Field(..., min_length=1)
+    files: list[str] | None = None
+
+
+class WorktreeMergeRequest(BaseModel):
+    deleteAfter: bool = False
 
 
 def _extract_request_token(request: Request) -> str:
@@ -173,10 +194,48 @@ def create_app(
         except IsADirectoryError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.put("/api/files/content", dependencies=auth_dep)
+    async def save_file(req: WriteFileRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                write_workspace_file, cfg.workspace_root, req.path, req.content
+            )
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/diffs", dependencies=auth_dep)
     async def workspace_diffs() -> dict[str, Any]:
         diffs = await asyncio.to_thread(get_git_diffs, cfg.workspace_root)
         return {"diffs": diffs}
+
+    @app.post("/api/git/revert", dependencies=auth_dep)
+    async def git_revert(req: GitRevertRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(revert_workspace_file, cfg.workspace_root, req.path)
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/git/commit", dependencies=auth_dep)
+    async def git_commit(req: GitCommitRequest) -> dict[str, Any]:
+        git_env = settings_store.get_git_env()
+        try:
+            return await asyncio.to_thread(
+                commit_workspace_changes,
+                cfg.workspace_root,
+                req.message,
+                files=req.files,
+                env=git_env or None,
+            )
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/terminal", dependencies=auth_dep)
     async def terminal_exec(req: TerminalRequest) -> dict[str, Any]:
@@ -238,6 +297,17 @@ def create_app(
     @app.delete("/api/memory", dependencies=auth_dep)
     async def delete_memory() -> dict[str, Any]:
         return await asyncio.to_thread(sessions.clear_memory)
+
+    @app.get("/api/audit", dependencies=auth_dep)
+    async def get_audit(
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        entries = await asyncio.to_thread(sessions.get_audit_log, limit)
+        return {"entries": entries}
+
+    @app.delete("/api/audit", dependencies=auth_dep)
+    async def delete_audit() -> dict[str, Any]:
+        return await asyncio.to_thread(sessions.clear_audit_log)
 
     # --- Sessions & Agent SSE ------------------------------------------
 
@@ -311,6 +381,23 @@ def create_app(
         if updated is None:
             raise HTTPException(status_code=404, detail="Session not found")
         return updated
+
+    @app.post("/api/sessions/{session_id}/worktree/merge", dependencies=auth_dep)
+    async def merge_worktree(session_id: str, req: WorktreeMergeRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                sessions.merge_session_worktree,
+                session_id,
+                delete_after=req.deleteAfter,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/sessions/{session_id}/worktree", dependencies=auth_dep)
+    async def delete_worktree(session_id: str) -> dict[str, Any]:
+        return await asyncio.to_thread(sessions.cleanup_session_worktree, session_id)
 
     # --- Static Frontend (gow-web-ui) ----------------------------------
 

@@ -172,6 +172,52 @@ export function clearMemory() {
   });
 }
 
+export function saveFileContent(path, content) {
+  return requestJson('/files/content', {
+    method: 'PUT',
+    body: JSON.stringify({ path, content }),
+  });
+}
+
+export function revertGitFile(path) {
+  return requestJson('/git/revert', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
+}
+
+export function commitGitChanges(message, files = null) {
+  const payload = files ? { message, files } : { message };
+  return requestJson('/git/commit', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchAuditLog(limit = 100) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  return requestJson(`/audit?${params.toString()}`);
+}
+
+export function clearAuditLog() {
+  return requestJson('/audit', {
+    method: 'DELETE',
+  });
+}
+
+export function mergeSessionWorktree(sessionId, deleteAfter = false) {
+  return requestJson(`/sessions/${encodeURIComponent(sessionId)}/worktree/merge`, {
+    method: 'POST',
+    body: JSON.stringify({ deleteAfter }),
+  });
+}
+
+export function cleanupSessionWorktree(sessionId) {
+  return requestJson(`/sessions/${encodeURIComponent(sessionId)}/worktree`, {
+    method: 'DELETE',
+  });
+}
+
 export async function sendPromptStream({
   sessionId,
   prompt,

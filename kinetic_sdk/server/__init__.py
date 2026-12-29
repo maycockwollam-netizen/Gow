@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.mcp_manager import MCPManager
+from kinetic_sdk.server.runtime_manager import RuntimeManager
 from kinetic_sdk.server.session_manager import (
     LLMFactory,
     SessionManager,
@@ -57,6 +58,7 @@ def run_server(config: ServerConfig | None = None, **uvicorn_kwargs: Any) -> Non
 __all__ = [
     "LLMFactory",
     "MCPManager",
+    "RuntimeManager",
     "ServerConfig",
     "SessionManager",
     "SessionRecord",

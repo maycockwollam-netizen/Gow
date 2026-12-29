@@ -1109,6 +1109,7 @@
     "server": [
       "LLMFactory",
       "MCPManager",
+      "RuntimeManager",
       "ServerConfig",
       "SessionManager",
       "SessionRecord",
