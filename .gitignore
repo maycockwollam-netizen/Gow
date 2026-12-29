@@ -17,3 +17,6 @@ dist/
 
 # OpenHands agent memory
 .openhands/
+
+# Gow web server local state (settings & sessions)
+.gow/

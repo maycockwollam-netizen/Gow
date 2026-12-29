@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="vi" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>gow — Agent Workbench</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <script src="src/tailwind.config.js"></script>
+  <link rel="stylesheet" href="styles/tokens.css" />
+  <link rel="stylesheet" href="styles/app.css" />
+</head>
+<body class="font-sans antialiased overflow-hidden bg-canvas text-ink selection:bg-white/15">
+  <div class="flex h-screen w-full overflow-hidden">
+    <div id="backdrop" class="fixed inset-0 z-30 hidden bg-black/65"></div>
+
+    <!-- LEFT RAIL: Project + Search + Sessions + Settings -->
+    <aside id="left-rail" class="drawer-gpu fixed inset-y-0 left-0 z-40 flex w-64 -translate-x-full flex-col border-r border-line bg-rail transition-transform duration-150 md:static md:translate-x-0">
+      <!-- Project / Workspace Header -->
+      <div class="flex h-12 shrink-0 items-center justify-between gap-2 px-3 border-b border-line">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded bg-ink text-[11px] font-mono font-bold text-canvas">g</span>
+          <div class="min-w-0">
+            <select id="project-select" class="bg-transparent text-xs font-semibold text-ink focus:outline-none cursor-pointer truncate max-w-[130px]" aria-label="Chọn dự án">
+              <option value="Gow" class="bg-elevated text-ink">Gow</option>
+              <option value="Kinetic-Sdk-agents-" class="bg-elevated text-ink">Kinetic-Sdk-agents-</option>
+            </select>
+          </div>
+        </div>
+        <div class="flex items-center gap-1">
+          <button id="cmdk-btn" type="button" class="inline-flex h-7 items-center gap-1 rounded-md border border-line bg-elevated px-1.5 font-mono text-[10px] text-inkFaint hover:text-ink hover:border-lineStrong transition" title="Command Palette (Ctrl/⌘+K)">
+            <span>⌘K</span>
+          </button>
+          <button id="new-session-btn" type="button" class="inline-flex h-7 w-7 items-center justify-center rounded-md text-inkMuted hover:bg-hover hover:text-ink transition" title="Phiên mới">
+            <i data-lucide="square-pen" class="h-3.5 w-3.5"></i>
+          </button>
+        </div>
+      </div>
+
+      <!-- Branch + Diff Stat -->
+      <div class="flex items-center justify-between px-3 py-2 text-[11px] border-b border-line/70">
+        <span class="inline-flex items-center gap-1.5 font-mono text-inkMuted truncate">
+          <i data-lucide="git-branch" class="h-3 w-3 shrink-0 text-inkFaint"></i>
+          <span id="branch-name">main</span>
+        </span>
+        <span id="rail-diff-stat" class="font-mono text-[10.5px] shrink-0">
+          <span class="text-emerald-400">+0</span>
+          <span class="text-rose-400 ml-1">-0</span>
+        </span>
+      </div>
+
+      <!-- Search Sessions -->
+      <div class="px-2.5 pt-2.5 pb-1">
+        <div class="relative flex items-center">
+          <i data-lucide="search" class="pointer-events-none absolute left-2.5 h-3 w-3 text-inkFaint"></i>
+          <input id="session-search" type="text" placeholder="Tìm session..." class="w-full rounded-lg border border-line bg-panel py-1.5 pl-7 pr-2.5 text-xs text-ink placeholder-inkFaint focus:border-lineStrong focus:outline-none" />
+        </div>
+      </div>
+
+      <!-- Sessions List -->
+      <div class="px-3 pt-2 pb-1 flex items-center justify-between">
+        <span class="text-[10px] font-medium uppercase tracking-wider text-inkFaint">Sessions</span>
+        <span id="session-count" class="font-mono text-[10px] text-inkFaint">0</span>
+      </div>
+      <div id="session-list" class="flex-1 overflow-y-auto px-2 space-y-0.5 pb-2"></div>
+
+      <!-- Rail Footer -->
+      <div class="border-t border-line px-2.5 py-2 flex items-center justify-between text-[11px] text-inkMuted">
+        <button id="open-settings-btn" type="button" class="inline-flex items-center gap-1.5 rounded-md px-2 py-1 hover:bg-hover hover:text-ink transition">
+          <i data-lucide="settings-2" class="h-3.5 w-3.5"></i>
+          <span>Settings & MCP</span>
+        </button>
+        <button id="export-session-btn" type="button" class="inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-hover hover:text-ink transition" title="Xuất hội thoại Markdown">
+          <i data-lucide="download" class="h-3.5 w-3.5"></i>
+        </button>
+      </div>
+    </aside>
+
+    <!-- CENTER: Conversation + Task Plan + Composer -->
+    <main class="flex min-w-0 flex-1 flex-col bg-canvas">
+      <!-- Top Bar -->
+      <header class="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-line px-3 sm:px-4">
+        <div class="flex items-center gap-2 min-w-0">
+          <button id="toggle-left-btn" type="button" class="inline-flex h-7 w-7 items-center justify-center rounded-md text-inkMuted hover:bg-hover hover:text-ink transition" title="Ẩn/hiện sidebar">
+            <i data-lucide="panel-left" class="h-4 w-4"></i>
+          </button>
+          <span id="session-title" class="truncate text-xs font-medium text-ink">Phiên mới</span>
+          <span id="live-status" class="hidden items-center gap-1.5 text-[11px] text-inkMuted shrink-0">
+            <span class="h-1.5 w-1.5 rounded-full bg-amber-400 pulse-dot"></span>
+            <span id="live-status-text">đang chạy</span>
+          </span>
+        </div>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <span id="top-usage" class="hidden sm:inline font-mono text-[11px] text-inkFaint">0 tok · $0.000</span>
+          <button id="top-gate-btn" type="button" class="hidden sm:inline-flex items-center gap-1.5 rounded-md border border-line bg-elevated px-2 py-1 font-mono text-[10.5px] text-inkMuted hover:border-lineStrong hover:text-ink transition">
+            <span id="top-gate-dot" class="h-1.5 w-1.5 rounded-full bg-neutral-600"></span>
+            <span id="top-gate-text">gate idle</span>
+          </button>
+          <button id="toggle-workspace-btn" type="button" class="inline-flex items-center gap-1.5 rounded-md border border-line bg-elevated px-2.5 py-1 text-[11px] font-medium text-inkMuted hover:border-lineStrong hover:text-ink transition">
+            <i data-lucide="panel-right" class="h-3.5 w-3.5"></i>
+            <span class="hidden sm:inline">Workspace</span>
+          </button>
+        </div>
+      </header>
+
+      <!-- Compact Plan / Todo Progress Strip (shown when active session has plan steps) -->
+      <div id="plan-strip" class="hidden shrink-0 border-b border-line bg-panel/80 px-4 py-2">
+        <div class="mx-auto flex max-w-[740px] flex-wrap items-center justify-between gap-2 text-[11px]">
+          <div class="flex items-center gap-2 min-w-0">
+            <i data-lucide="list-checks" class="h-3.5 w-3.5 text-inkMuted shrink-0"></i>
+            <span id="plan-summary" class="font-medium text-neutral-300 truncate">Kế hoạch: 0/0 hoàn tất</span>
+          </div>
+          <div id="plan-dots" class="flex items-center gap-1"></div>
+        </div>
+      </div>
+
+      <!-- Conversation Stream -->
+      <div id="scroll-area" class="flex-1 overflow-y-auto px-4 sm:px-6">
+        <div id="timeline" class="mx-auto flex min-h-full w-full max-w-[740px] flex-col gap-4 py-6 pb-8"></div>
+      </div>
+
+      <!-- Composer -->
+      <div class="shrink-0 px-3 pb-3 pt-1 sm:px-6 sm:pb-4">
+        <div class="relative mx-auto w-full max-w-[740px]">
+
+          <!-- Slash Command Popover -->
+          <div id="slash-menu" class="hidden absolute bottom-full left-0 mb-2 w-72 overflow-hidden rounded-xl border border-lineStrong bg-elevated shadow-2xl z-20">
+            <div class="border-b border-line px-3 py-1.5 text-[10px] font-mono uppercase tracking-wider text-inkFaint">Commands</div>
+            <button type="button" data-cmd="fix" class="slash-item flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-hover transition">
+              <span class="font-mono text-xs text-ink">/fix</span>
+              <span class="text-[11px] text-inkMuted truncate">Sửa bug + Diff + TestGate</span>
+            </button>
+            <button type="button" data-cmd="delegate" class="slash-item flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-hover transition">
+              <span class="font-mono text-xs text-ink">/delegate</span>
+              <span class="text-[11px] text-inkMuted truncate">Chạy Subagent song song</span>
+            </button>
+            <button type="button" data-cmd="audit" class="slash-item flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-hover transition">
+              <span class="font-mono text-xs text-ink">/audit</span>
+              <span class="text-[11px] text-inkMuted truncate">Audit MCP & Tenant isolation</span>
+            </button>
+            <button type="button" data-cmd="compact" class="slash-item flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-hover transition">
+              <span class="font-mono text-xs text-ink">/compact</span>
+              <span class="text-[11px] text-inkMuted truncate">Nén context window</span>
+            </button>
+          </div>
+
+          <!-- @ File Mention Popover -->
+          <div id="mention-menu" class="hidden absolute bottom-full left-0 mb-2 w-80 overflow-hidden rounded-xl border border-lineStrong bg-elevated shadow-2xl z-20">
+            <div class="border-b border-line px-3 py-1.5 text-[10px] font-mono uppercase tracking-wider text-inkFaint">Đính kèm file vào context</div>
+            <div id="mention-list" class="max-h-48 overflow-y-auto py-1"></div>
+          </div>
+
+          <!-- Composer Card -->
+          <div class="rounded-2xl border border-lineStrong bg-panel shadow-lg shadow-black/30 transition focus-within:border-neutral-600">
+            <!-- Attached Context Pills -->
+            <div id="attached-files-bar" class="hidden flex-wrap items-center gap-1.5 px-3 pt-2.5"></div>
+
+            <textarea
+              id="chat-input"
+              rows="1"
+              placeholder="Giao việc cho Gow..."
+              class="min-h-[44px] max-h-40 w-full resize-none bg-transparent px-4 pt-3 pb-1.5 text-[13.5px] leading-5 text-ink placeholder-inkFaint focus:outline-none"
+            ></textarea>
+
+            <!-- Compact Unified Composer Toolbar -->
+            <div class="flex items-center justify-between gap-2 px-2.5 pb-2.5 pt-1">
+              <div class="flex min-w-0 items-center gap-1 overflow-x-auto no-scrollbar">
+                <!-- Attach Menu Button (+) -->
+                <input id="attach-img-input" type="file" multiple class="hidden" accept="image/*" />
+                <input id="attach-file-input" type="file" multiple class="hidden" />
+                <button id="attach-btn" type="button" class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-elevated text-inkMuted transition hover:bg-hover hover:text-ink" title="Đính kèm file hoặc prompt" aria-label="Đính kèm">
+                  <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14"/></svg>
+                </button>
+
+                <!-- Mode Pill (opens custom dark picker) -->
+                <button id="mode-btn" type="button" class="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-line bg-elevated px-2.5 text-[11px] font-medium text-ink transition hover:bg-hover" aria-label="Chế độ agent">
+                  <span id="mode-label">Build</span>
+                  <svg class="h-3 w-3 text-inkMuted" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/></svg>
+                </button>
+
+                <!-- Model Pill (opens custom dark picker) -->
+                <button id="model-btn" type="button" class="inline-flex h-7 shrink-0 max-w-[140px] items-center gap-1 rounded-lg px-2 font-mono text-[11px] text-inkMuted transition hover:bg-hover hover:text-ink" aria-label="Model LLM">
+                  <span id="model-label" class="truncate">gpt-4o</span>
+                  <svg class="h-3 w-3 shrink-0 text-inkFaint" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/></svg>
+                </button>
+
+                <span class="mx-0.5 h-3.5 w-px shrink-0 bg-line"></span>
+
+                <button id="mention-btn" type="button" class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg font-mono text-xs text-inkMuted transition hover:bg-hover hover:text-ink" title="Đính kèm file (@)">
+                  @
+                </button>
+                <button id="slash-btn" type="button" class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg font-mono text-xs text-inkMuted transition hover:bg-hover hover:text-ink" title="Slash commands (/)">
+                  /
+                </button>
+
+                <button id="policy-btn" type="button" class="hidden sm:inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg px-2 text-[11px] text-inkMuted transition hover:bg-hover hover:text-ink" title="Đổi chính sách xác nhận">
+                  <span id="policy-dot" class="h-1.5 w-1.5 rounded-full bg-amber-400"></span>
+                  <span id="policy-text">Ask shell</span>
+                </button>
+              </div>
+
+              <div class="flex shrink-0 items-center gap-1.5">
+                <button id="stop-btn" type="button" class="hidden h-8 items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-2.5 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/20">
+                  <i data-lucide="square" class="h-2.5 w-2.5 fill-current"></i>
+                  Stop
+                </button>
+                <button id="send-btn" type="button" class="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-ink text-canvas transition hover:bg-neutral-300 active:scale-95 disabled:cursor-not-allowed disabled:opacity-30" aria-label="Gửi">
+                  <i data-lucide="arrow-up" class="h-4 w-4"></i>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- RIGHT WORKSPACE PANEL: Changes/Diff | Files | Terminal | Events | API -->
+    <aside id="workspace-panel" class="drawer-gpu fixed inset-y-0 right-0 z-40 flex w-[92vw] max-w-[420px] translate-x-full flex-col border-l border-line bg-rail transition-transform duration-150 lg:static lg:translate-x-0 lg:w-[390px] xl:w-[420px]">
+      <!-- Panel Tabs -->
+      <div class="flex h-12 shrink-0 items-center justify-between gap-1 border-b border-line px-2">
+        <div class="flex items-center gap-0.5 overflow-x-auto">
+          <button data-ptab="changes" class="ptab shrink-0 rounded-md px-2.5 py-1 text-xs font-medium bg-hover text-ink">
+            Diff <span id="tab-diff-count" class="ml-1 font-mono text-[10px] text-inkFaint">0</span>
+          </button>
+          <button data-ptab="files" class="ptab shrink-0 rounded-md px-2.5 py-1 text-xs font-medium text-inkMuted hover:text-ink">Files</button>
+          <button data-ptab="tasks" class="ptab shrink-0 rounded-md px-2.5 py-1 text-xs font-medium text-inkMuted hover:text-ink">
+            Tasks <span id="tab-tasks-count" class="ml-1 font-mono text-[10px] text-inkFaint">0</span>
+          </button>
+          <button data-ptab="terminal" class="ptab shrink-0 rounded-md px-2.5 py-1 text-xs font-medium text-inkMuted hover:text-ink">Terminal</button>
+          <button data-ptab="events" class="ptab shrink-0 rounded-md px-2.5 py-1 text-xs font-medium text-inkMuted hover:text-ink">Events</button>
+          <button data-ptab="api" class="ptab shrink-0 rounded-md px-2.5 py-1 text-xs font-medium text-inkMuted hover:text-ink">API</button>
+        </div>
+        <button id="close-workspace-btn" type="button" class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-inkMuted hover:bg-hover hover:text-ink lg:hidden">
+          <i data-lucide="x" class="h-4 w-4"></i>
+        </button>
+      </div>
+
+      <!-- Pane: Diff / Changes -->
+      <div id="pane-changes" class="wpane flex-1 overflow-y-auto p-3 space-y-3"></div>
+
+      <!-- Pane: Tasks / Planning -->
+      <div id="pane-tasks" class="wpane hidden flex-1 flex-col overflow-hidden">
+        <div class="shrink-0 border-b border-line p-3 space-y-2.5">
+          <div class="flex items-center justify-between text-xs">
+            <span class="font-medium text-ink">Kế hoạch công việc</span>
+            <span id="tasks-progress-text" class="font-mono text-[10.5px] text-inkFaint">0/0 hoàn tất</span>
+          </div>
+          <div class="h-1.5 w-full overflow-hidden rounded-full bg-panel">
+            <div id="tasks-progress-bar" class="h-full rounded-full bg-emerald-400 transition-all duration-200" style="width: 0%"></div>
+          </div>
+          <div class="flex items-center gap-1.5 pt-0.5">
+            <input id="new-task-input" type="text" placeholder="Thêm task mới..." class="min-w-0 flex-1 rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 text-xs text-ink placeholder-inkFaint focus:outline-none focus:border-inkFaint" />
+            <button id="add-task-btn" type="button" class="shrink-0 rounded-lg bg-ink px-2.5 py-1.5 text-xs font-semibold text-canvas transition hover:bg-neutral-300">Thêm</button>
+          </div>
+        </div>
+        <div id="tasks-list" class="flex-1 overflow-y-auto p-3 space-y-1.5"></div>
+      </div>
+
+      <!-- Pane: Files Browser -->
+      <div id="pane-files" class="wpane hidden flex-1 flex-col overflow-hidden">
+        <div class="border-b border-line px-3 py-2 flex items-center justify-between text-[11px] text-inkMuted">
+          <span class="font-mono truncate" id="files-root-label">Gow /</span>
+          <span class="text-inkFaint">click để xem & gắn @</span>
+        </div>
+        <div class="flex-1 flex flex-col overflow-hidden">
+          <div id="file-tree" class="max-h-48 shrink-0 overflow-y-auto border-b border-line p-2 space-y-0.5 font-mono text-xs"></div>
+          <div id="file-preview" class="flex-1 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed bg-canvas"></div>
+        </div>
+      </div>
+
+      <!-- Pane: Interactive Terminal -->
+      <div id="pane-terminal" class="wpane hidden flex-1 flex-col overflow-hidden bg-canvas">
+        <div id="term-output" class="flex-1 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed space-y-2"></div>
+        <div class="border-t border-line bg-panel px-3 py-2 flex items-center gap-2 font-mono text-xs">
+          <span class="text-emerald-400 shrink-0">$</span>
+          <input id="term-input" type="text" placeholder="Thử: pytest -q | ruff check . | git status | ls" class="flex-1 bg-transparent text-ink placeholder-inkFaint focus:outline-none" />
+        </div>
+      </div>
+
+      <!-- Pane: Events / Usage / TestGate -->
+      <div id="pane-events" class="wpane hidden flex-1 flex-col overflow-hidden p-3 gap-3">
+        <div class="grid grid-cols-3 gap-2 shrink-0 text-[11px]">
+          <div class="rounded-lg border border-line bg-elevated p-2">
+            <div class="text-inkFaint text-[10px]">Tokens</div>
+            <div id="ev-tokens" class="font-mono text-xs text-ink mt-0.5">0</div>
+          </div>
+          <div class="rounded-lg border border-line bg-elevated p-2">
+            <div class="text-inkFaint text-[10px]">Cost</div>
+            <div id="ev-cost" class="font-mono text-xs text-ink mt-0.5">$0.0000</div>
+          </div>
+          <div class="rounded-lg border border-line bg-elevated p-2">
+            <div class="text-inkFaint text-[10px]">Loop</div>
+            <div id="ev-iters" class="font-mono text-xs text-ink mt-0.5">0/20</div>
+          </div>
+        </div>
+        <div class="flex items-center justify-between shrink-0">
+          <span class="font-mono text-[11px] text-inkMuted">EventBus → SSE Stream</span>
+          <div class="flex gap-1.5">
+            <button id="copy-sse-btn" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[11px] text-inkMuted hover:text-ink">Copy</button>
+            <button id="clear-sse-btn" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[11px] text-inkMuted hover:text-rose-400">Clear</button>
+          </div>
+        </div>
+        <div id="sse-list" class="flex-1 overflow-y-auto space-y-1.5 font-mono text-[11px]"></div>
+      </div>
+
+      <!-- Pane: FastAPI SSE API Contract -->
+      <div id="pane-api" class="wpane hidden flex-1 overflow-y-auto p-3.5 space-y-3 text-xs">
+        <div id="api-status-card" class="rounded-lg border border-line bg-elevated p-3 text-inkMuted leading-relaxed">
+          Đang kết nối trực tiếp tới <code class="font-mono text-ink">kinetic_sdk.server</code> (FastAPI + SSE + <code class="font-mono text-ink">AsyncAgent</code>).
+        </div>
+        <div class="rounded-lg border border-line bg-elevated p-2.5 font-mono text-[11px] space-y-1 text-inkMuted">
+          <div><span class="text-sky-400">GET </span> /api/health · /api/workspace</div>
+          <div><span class="text-sky-400">GET </span> /api/files · /api/files/content?path=...</div>
+          <div><span class="text-sky-400">GET </span> /api/diffs</div>
+          <div><span class="text-emerald-400">POST</span> /api/terminal</div>
+          <div><span class="text-sky-400">GET </span> /api/sessions · <span class="text-emerald-400">POST</span> /api/sessions</div>
+          <div><span class="text-emerald-400">POST</span> /api/sessions/{id}/events (SSE)</div>
+          <div><span class="text-amber-400">POST</span> /api/sessions/{id}/approvals/{aid}</div>
+          <div><span class="text-rose-400">POST</span> /api/sessions/{id}/cancel · /compact</div>
+          <div><span class="text-sky-400">GET </span> / <span class="text-amber-400">PUT</span> /api/settings</div>
+        </div>
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between">
+            <span class="font-medium text-ink">Khởi chạy Gow Web Server</span>
+            <button id="copy-api-btn" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[11px] text-inkMuted hover:text-ink">Copy</button>
+          </div>
+          <pre id="api-code" class="rounded-lg border border-line bg-elevated p-3 font-mono text-[10.5px] leading-relaxed text-neutral-300 overflow-x-auto">pip install -e ".[server,llm]"
+export OPENAI_API_KEY="sk-..."   # hoặc nhập trong Settings -> LLM
+python web_server.py --workspace . --port 8000
+
+# Hoặc embed vào FastAPI có sẵn:
+from pathlib import Path
+from kinetic_sdk.server import ServerConfig, create_app
+
+app = create_app(ServerConfig(workspace_root=Path(".")))</pre>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Command Palette Modal (Cmd/Ctrl+K) -->
+  <div id="cmdk-modal" class="fixed inset-0 z-50 hidden items-start justify-center bg-black/65 pt-20 px-4">
+    <div class="w-full max-w-lg overflow-hidden rounded-2xl border border-lineStrong bg-elevated shadow-2xl">
+      <div class="flex items-center gap-2 border-b border-line px-4 py-3">
+        <i data-lucide="search" class="h-4 w-4 text-inkFaint"></i>
+        <input id="cmdk-input" type="text" placeholder="Tìm lệnh nhanh..." class="flex-1 bg-transparent text-sm text-ink placeholder-inkFaint focus:outline-none" />
+        <kbd class="rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px] text-inkFaint">ESC</kbd>
+      </div>
+      <div id="cmdk-list" class="max-h-72 overflow-y-auto p-1.5 space-y-0.5 text-xs"></div>
+    </div>
+  </div>
+
+  <!-- Full OpenHands/OpenCode-style Settings Shell -->
+  <div id="settings-modal" class="fixed inset-0 z-50 hidden items-center justify-center bg-black/75 p-0 sm:p-6">
+    <div id="settings-card" class="flex h-full min-h-0 w-full max-w-4xl flex-col overflow-hidden bg-rail sm:h-[86dvh] sm:max-h-[680px] sm:rounded-2xl sm:border sm:border-lineStrong sm:shadow-2xl sm:flex-row">
+      <!-- Left Settings Nav -->
+      <nav id="settings-nav" class="flex shrink-0 flex-row gap-1 overflow-x-auto overscroll-x-contain border-b border-line bg-rail p-2.5 sm:w-56 sm:flex-col sm:overflow-y-auto sm:border-b-0 sm:border-r sm:p-3" style="-webkit-overflow-scrolling: touch;">
+        <div class="hidden px-2.5 pb-2 pt-1 sm:block">
+          <div class="text-sm font-semibold text-ink">Settings</div>
+          <div class="text-[11px] text-inkFaint">gow v0.2 · local backend</div>
+        </div>
+        <button type="button" data-stab="app" class="stab flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium bg-hover text-ink text-left">
+          <i data-lucide="sliders" class="h-3.5 w-3.5 shrink-0"></i><span>Application</span>
+        </button>
+        <button type="button" data-stab="llm" class="stab flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-inkMuted hover:bg-hover/60 hover:text-ink text-left">
+          <i data-lucide="cpu" class="h-3.5 w-3.5 shrink-0"></i><span>LLM & Providers</span>
+        </button>
+        <button type="button" data-stab="agent" class="stab flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-inkMuted hover:bg-hover/60 hover:text-ink text-left">
+          <i data-lucide="brain" class="h-3.5 w-3.5 shrink-0"></i><span>Agent & Memory</span>
+        </button>
+        <button type="button" data-stab="verify" class="stab flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-inkMuted hover:bg-hover/60 hover:text-ink text-left">
+          <i data-lucide="shield-check" class="h-3.5 w-3.5 shrink-0"></i><span>Verification</span>
+        </button>
+        <button type="button" data-stab="runtime" class="stab flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-inkMuted hover:bg-hover/60 hover:text-ink text-left">
+          <i data-lucide="box" class="h-3.5 w-3.5 shrink-0"></i><span>Limits & Runtime</span>
+        </button>
+        <button type="button" data-stab="integrations" class="stab flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-inkMuted hover:bg-hover/60 hover:text-ink text-left">
+          <i data-lucide="link-2" class="h-3.5 w-3.5 shrink-0"></i><span>Integrations</span>
+        </button>
+        <button type="button" data-stab="mcp" class="stab flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-inkMuted hover:bg-hover/60 hover:text-ink text-left">
+          <i data-lucide="plug" class="h-3.5 w-3.5 shrink-0"></i><span>MCP & Secrets</span>
+        </button>
+      </nav>
+
+      <!-- Right Settings Content -->
+      <div class="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
+        <div id="settings-header" class="flex shrink-0 items-center justify-between gap-2 border-b border-line px-4 py-2 sm:min-h-12 sm:px-5 sm:py-2.5">
+          <div class="min-w-0">
+            <h2 id="settings-heading" class="text-sm font-semibold leading-snug text-ink">Application</h2>
+            <p id="settings-sub" class="hidden sm:block text-[11px] leading-snug text-inkFaint">Ngôn ngữ, giao diện, âm thanh và Git identity.</p>
+          </div>
+          <button id="close-settings-btn" type="button" class="shrink-0 rounded-md p-1.5 text-inkMuted hover:bg-hover hover:text-ink">
+            <i data-lucide="x" class="h-4 w-4"></i>
+          </button>
+        </div>
+
+        <div id="settings-body" class="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 pb-16 text-xs space-y-5 sm:p-5 sm:pb-6" style="-webkit-overflow-scrolling: touch;"></div>
+
+        <!-- Sticky Save Bar (OpenHands dirty-state pattern) -->
+        <div id="settings-footer" class="flex shrink-0 items-center justify-between gap-2 border-t border-line bg-panel px-4 py-2.5 sm:px-5 sm:py-3">
+          <span id="settings-dirty-note" class="truncate text-[11px] text-inkFaint">Đã đồng bộ.</span>
+          <div class="flex shrink-0 items-center gap-1.5 sm:gap-2">
+            <button id="settings-reset-btn" type="button" class="whitespace-nowrap rounded-lg border border-line px-2.5 py-1.5 text-xs text-inkMuted hover:bg-hover hover:text-ink transition disabled:opacity-35 sm:px-3" disabled>Hoàn tác</button>
+            <button id="settings-save-btn" type="button" class="whitespace-nowrap rounded-lg bg-ink px-3 py-1.5 text-xs font-semibold text-canvas transition hover:bg-neutral-300 disabled:opacity-35 disabled:cursor-not-allowed sm:px-3.5" disabled>Save Changes</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div id="toast" class="pointer-events-none fixed bottom-5 left-1/2 z-50 -translate-x-1/2 translate-y-3 rounded-lg border border-lineStrong bg-elevated px-3 py-1.5 text-xs text-ink opacity-0 shadow-xl transition-[transform,opacity] duration-150"></div>
+
+  <!-- Custom Monochrome Picker Modal (replaces jarring native OS <select> popup) -->
+  <div id="custom-picker-overlay" class="fixed inset-0 z-[80] hidden items-end sm:items-center justify-center bg-black/75 p-0 sm:p-4">
+    <div id="custom-picker-sheet" class="w-full sm:max-w-sm rounded-t-2xl sm:rounded-2xl border border-lineStrong bg-panel shadow-2xl flex flex-col overflow-hidden max-h-[78dvh]">
+      <div class="flex items-center justify-between border-b border-line px-4 py-3 shrink-0">
+        <span id="custom-picker-title" class="text-xs font-semibold text-ink">Chọn</span>
+        <button id="custom-picker-close" type="button" class="rounded-lg p-1 text-inkMuted hover:bg-hover hover:text-ink" aria-label="Đóng">
+          <svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12"/></svg>
+        </button>
+      </div>
+      <div id="custom-picker-search-wrap" class="hidden border-b border-line px-3 py-2 shrink-0 bg-panel">
+        <div class="flex items-center gap-2 rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5">
+          <svg class="h-3.5 w-3.5 text-inkFaint shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path stroke-linecap="round" d="m20 20-3.5-3.5"/></svg>
+          <input id="custom-picker-search" type="text" placeholder="Tìm nhanh..." class="w-full bg-transparent text-xs text-ink placeholder-inkFaint focus:outline-none" />
+        </div>
+      </div>
+      <div id="custom-picker-list" class="flex-1 min-h-0 overflow-y-auto overscroll-contain p-1.5 space-y-0.5"></div>
+    </div>
+  </div>
+
+  <script type="module" src="src/main.js"></script>
+
+</body>
+</html>

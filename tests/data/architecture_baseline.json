@@ -1106,6 +1106,16 @@
       "redact_secrets",
       "redact_value"
     ],
+    "server": [
+      "LLMFactory",
+      "ServerConfig",
+      "SessionManager",
+      "SessionRecord",
+      "SettingsStore",
+      "WebServerPermissionPolicy",
+      "create_app",
+      "run_server"
+    ],
     "skills": [
       "FileSystemSkillLoader",
       "LLMSkillReviewer",

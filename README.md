@@ -112,6 +112,15 @@ Chỉ cần chạy lõi không dùng Telegram:
 pip install -e ".[llm]"
 ```
 
+## Chạy Web Server + Web UI (FastAPI + SSE)
+```bash
+pip install -e ".[server,llm]"
+export OPENAI_API_KEY="api_key_cua_ban"   # tùy chọn (hoặc nhập trực tiếp trong Settings → LLM)
+python web_server.py --workspace . --port 8000
+# hoặc: gow-server --workspace . --port 8000
+```
+Mở `http://127.0.0.1:8000` để dùng giao diện **gow-web-ui** (Chat streaming SSE, Allow/Deny shell approval, File browser, Git Diff, Terminal thật, Tasks, Subagents, Settings lưu tại `.gow/settings.json`). Nếu chưa cấu hình API key, server tự chạy **Demo Mode** để thử toàn bộ luồng.
+
 ## Chạy thử bot Telegram mẫu
 ```bash
 export TELEGRAM_BOT_TOKEN="token_tu_botfather"

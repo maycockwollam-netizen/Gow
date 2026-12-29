@@ -1,0 +1,2624 @@
+import { PROVIDER_PRESETS } from './data/providers.js';
+import { PROMPT_TEMPLATES } from './data/prompts.js';
+import { SETTINGS_META } from './data/settings-meta.js';
+import { WORKSPACE_FILES } from './data/files.js';
+import { ATTACH_ICONS, INTEGRATION_ICONS } from './utils/icons.js';
+import { $, esc } from './utils/dom.js';
+import {
+  fetchHealth,
+  fetchWorkspace,
+  fetchFiles,
+  fetchFileContent,
+  fetchDiffs,
+  runTerminal,
+  fetchSessions,
+  createSession,
+  updateSession,
+  deleteSession,
+  compactSession,
+  cancelSessionRun,
+  resolveApproval,
+  fetchSettings,
+  saveSettings,
+  sendPromptStream,
+} from './services/api.js';
+
+
+    (function () {
+
+
+      function toast(msg) {
+        const el = $('toast');
+        el.textContent = msg;
+        el.classList.remove('opacity-0', 'translate-y-3');
+        el.classList.add('opacity-100', 'translate-y-0');
+        clearTimeout(toast._t);
+        toast._t = setTimeout(() => {
+          el.classList.add('opacity-0', 'translate-y-3');
+          el.classList.remove('opacity-100', 'translate-y-0');
+        }, 1800);
+      }
+
+      function copyText(text, label = 'Đã copy') {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(() => toast(label)).catch(() => fallbackCopy(text, label));
+        } else {
+          fallbackCopy(text, label);
+        }
+      }
+      function fallbackCopy(text, label) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand('copy'); toast(label); } catch (_) { toast('Không thể copy'); }
+        document.body.removeChild(ta);
+      }
+
+      function renderMarkdown(text) {
+        let html = esc(text);
+        html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+          const enc = encodeURIComponent(code.trim());
+          return `<div class="my-2.5 overflow-hidden rounded-xl border border-line bg-rail">
+            <div class="flex items-center justify-between border-b border-line px-3 py-1.5 text-[11px] text-inkFaint">
+              <span class="font-mono">${lang || 'text'}</span>
+              <button type="button" data-copy-code="${enc}" class="copy-code-btn hover:text-ink transition">Copy</button>
+            </div>
+            <pre class="p-3 font-mono text-xs leading-relaxed text-neutral-200 overflow-x-auto">${code.trim()}</pre>
+          </div>`;
+        });
+        html = html.replace(/`([^`]+)`/g, '<code class="rounded bg-hover px-1.5 py-0.5 font-mono text-[12px] text-neutral-200">$1</code>');
+        html = html.replace(/\*\*([^*]+)\*\*/g, '<strong class="font-semibold text-ink">$1</strong>');
+        html = html.replace(/\n/g, '<br>');
+        return html;
+      }
+
+      function renderDiffLines(lines) {
+        return lines
+          .map((line) => {
+            const cls = line.startsWith('+')
+              ? 'diff-add'
+              : line.startsWith('-')
+              ? 'diff-del'
+              : line.startsWith('@@')
+              ? 'diff-hunk'
+              : 'text-inkMuted';
+            return `<div class="px-3 py-0.5 font-mono text-[11px] leading-5 whitespace-pre-wrap break-all ${cls}">${esc(line)}</div>`;
+          })
+          .join('');
+      }
+
+      // -------------------- Repo Files Mock --------------------
+      // Imported from ./data/files.js
+
+      let seq = 300;
+      const uid = (p) => `${p}_${++seq}`;
+
+      const state = {
+        backendConnected: false,
+        backendMode: 'offline',
+        workspaceFiles: WORKSPACE_FILES.map((f) => ({ path: f.path, size: (f.content || '').length })),
+        fileCache: Object.fromEntries(WORKSPACE_FILES.map((f) => [f.path, f.content])),
+        abortController: null,
+        project: 'Gow',
+        branch: 'main',
+        activeSessionId: 's_adr10',
+        model: 'gpt-4o',
+        mode: 'build',
+        policy: 'ask',
+        search: '',
+        panelTab: 'changes',
+        panelOpenMobile: false,
+        leftCollapsed: false,
+        selectedFile: 'kinetic_sdk/agent/loop_steps.py',
+        attachedFiles: [],
+        running: false,
+        pendingApproval: null,
+        timers: [],
+        settingsTab: 'app',
+        settingsDirty: false,
+        settings: {
+          theme: 'neutral',
+          language: 'vi',
+          sound: false,
+          gitName: 'gow-dev',
+          gitEmail: 'dev@gow.local',
+          titleModel: 'auto',
+          providerMode: 'preset',
+          presetProvider: 'openai',
+          presetApiKey: '',
+          customName: '',
+          customModel: '',
+          baseUrl: '',
+          apiKey: '',
+          subagentsEnabled: true,
+          persistentMemory: true,
+          condenserEnabled: true,
+          condenserKind: 'llm_summarizing',
+          condenserMaxSize: 240,
+          keepFirstEvents: 2,
+          securityAnalyzer: 'llm_risk',
+          criticEnabled: true,
+          criticCommands: 'pytest -q && ruff check .',
+          maxVerificationRetries: 2,
+          maxIterations: 20,
+          maxBudgetUsd: '2.00',
+          runtimeMode: 'local',
+          worktreeBase: 'main',
+          worktreePrefix: 'gow/',
+          dockerCpu: '2',
+          dockerMem: '4g',
+        },
+        subagents: [
+          {
+            name: 'researcher',
+            model: 'gemini-2.5-flash',
+            description: 'Phân tích, tổng hợp thông tin chi tiết và lập kế hoạch.',
+            prompt: 'Bạn là subagent chuyên phân tích và tổng hợp. Trả lời ngắn gọn, có cấu trúc.',
+            enabled: true,
+          },
+          {
+            name: 'coder',
+            model: 'claude-3.7-sonnet',
+            description: 'Viết code, sửa lỗi và giải thích kỹ thuật.',
+            prompt: 'Bạn là subagent chuyên lập trình. Đưa ra code sạch và chạy được.',
+            enabled: true,
+          },
+        ],
+        showAddSubagent: false,
+        secrets: [
+          { name: 'OPENAI_API_KEY', value: 'sk-proj-••••••••' },
+          { name: 'GITHUB_TOKEN', value: 'ghp_••••••••' },
+        ],
+        showAddMcp: false,
+        newMcpTransport: 'stdio',
+        editingIntegration: null,
+        integrations: [
+          { id: 'github', name: 'GitHub', desc: 'Repo, PR, Issues và tự động push commit.', placeholder: 'ghp_... (Personal Access Token)', connected: false, detail: '' },
+          { id: 'gitlab', name: 'GitLab', desc: 'Đồng bộ merge request & pipeline CI/CD.', placeholder: 'glpat-...', connected: false, detail: '' },
+          { id: 'telegram', name: 'Telegram Bot', desc: 'Điều khiển Gow qua bot_telegram.py.', placeholder: '123456:ABC-DEF... (Bot Token)', connected: false, detail: '' },
+          { id: 'slack', name: 'Slack', desc: 'Gửi cảnh báo & xác nhận tool từ channel.', placeholder: 'xoxb-... hoặc Webhook URL', connected: false, detail: '' },
+          { id: 'discord', name: 'Discord', desc: 'Nhận thông báo session & TestGate.', placeholder: 'https://discord.com/api/webhooks/...', connected: false, detail: '' },
+          { id: 'linear', name: 'Linear', desc: 'Đọc ticket, cập nhật trạng thái issue.', placeholder: 'lin_api_...', connected: false, detail: '' },
+        ],
+        mcpServers: [
+          { name: 'filesystem-local', transport: 'stdio', endpoint: 'npx @modelcontextprotocol/server-filesystem .', scope: 'read_only', enabled: true },
+          { name: 'github-mcp', transport: 'stdio', endpoint: 'npx @modelcontextprotocol/server-github', scope: 'issues, pr', enabled: true },
+          { name: 'postgres-prod', transport: 'sse', endpoint: 'http://localhost:3100/sse', scope: 'blocked', enabled: false },
+        ],
+        terminal: [
+          { cmd: 'git status -s', out: 'M  kinetic_sdk/agent/loop_steps.py\nM  kinetic_sdk/agent/test_gate.py' },
+          { cmd: 'pytest -q tests/test_loop_steps.py', out: '28 passed in 0.42s' },
+        ],
+        sessions: [
+          {
+            id: 's_adr10',
+            title: 'ADR-0010 loop parity',
+            updatedAt: 'vừa xong',
+            tokens: 4280,
+            cost: 0.0184,
+            iterations: 3,
+            maxIterations: 20,
+            gateStatus: 'PASS',
+            plan: [
+              { label: 'Đọc loop_steps.py', status: 'done' },
+              { label: 'Kiểm tra parity sync/async', status: 'done' },
+              { label: 'Chạy TestGateVerifier', status: 'done' },
+            ],
+            diffs: [
+              {
+                file: 'kinetic_sdk/agent/loop_steps.py',
+                add: 8,
+                del: 2,
+                lines: [
+                  '@@ -118,6 +118,12 @@ def accept_final_answer(',
+                  '     if agent.answer_verifier is not None:',
+                  '-        accepted, feedback = agent.answer_verifier.verify(answer)',
+                  '+        accepted, feedback = yield ("verify", answer)',
+                  '         if not accepted:',
+                  '             yield ("verification_failed",)',
+                  '+            if verification_retries_left <= 0:',
+                  '+                yield ("raise_not_verified", answer, feedback)',
+                  '+                return FinalAnswerOutcome(FAIL, feedback=feedback)',
+                  '             verification_retries_left -= 1',
+                ],
+              },
+            ],
+            events: [
+              { ts: '21:01:02', type: 'agent.start', payload: { mode: 'build', model: 'gpt-4o' } },
+              { ts: '21:01:03', type: 'thought.end', payload: { duration_ms: 820 } },
+              { ts: '21:01:04', type: 'tool.call', payload: { tool: 'read_file', path: 'kinetic_sdk/agent/loop_steps.py' } },
+              { ts: '21:01:05', type: 'verification.passed', payload: { gate: 'TestGateVerifier' } },
+              { ts: '21:01:06', type: 'agent.done', payload: { tokens: 4280 } },
+            ],
+            items: [
+              {
+                id: 'i1',
+                kind: 'user',
+                mode: 'build',
+                files: ['kinetic_sdk/agent/loop_steps.py'],
+                text: 'Kiểm tra nhanh `loop_steps.py` và chạy `TestGateVerifier` xem slice 1 của ADR-0010 đã pass parity chưa.',
+              },
+              {
+                id: 'i_th',
+                kind: 'thought',
+                duration: '0.8s',
+                open: false,
+                text: 'Cần xác minh loop_steps.py không phụ thuộc asyncio/threading, rồi kiểm tra parity event giữa Agent và AsyncAgent bằng TestGateVerifier.',
+              },
+              {
+                id: 'i2',
+                kind: 'tool',
+                verb: 'Read',
+                target: 'kinetic_sdk/agent/loop_steps.py',
+                status: 'done',
+                ms: 18,
+                input: { path: 'kinetic_sdk/agent/loop_steps.py', lines: '1-150' },
+                output: 'def accept_final_answer(...) -> Generator[Effect, Any, FinalAnswerOutcome]',
+                open: false,
+              },
+              {
+                id: 'i3',
+                kind: 'tool',
+                verb: 'Patch',
+                target: 'kinetic_sdk/agent/loop_steps.py',
+                status: 'done',
+                ms: 26,
+                add: 8,
+                del: 2,
+                diff: [
+                  '@@ -118,6 +118,12 @@',
+                  '-        accepted, feedback = agent.answer_verifier.verify(answer)',
+                  '+        accepted, feedback = yield ("verify", answer)',
+                  '+            if verification_retries_left <= 0:',
+                  '+                yield ("raise_not_verified", answer, feedback)',
+                ],
+                open: true,
+              },
+              {
+                id: 'i4',
+                kind: 'testgate',
+                attempt: '1/2',
+                status: 'pass',
+                open: false,
+                commands: [
+                  { cmd: 'pytest -q tests/test_loop_steps.py tests/test_agent_async_parity.py', exit: 0, tail: '28 passed in 0.42s' },
+                  { cmd: 'ruff check kinetic_sdk/agent/loop_steps.py', exit: 0, tail: 'All checks passed!' },
+                ],
+              },
+              {
+                id: 'i5',
+                kind: 'assistant',
+                text: 'Slice 1 của **ADR-0010** (`accept_final_answer`) đã hoạt động đúng chuẩn Sans-I/O effect generator và pass parity.\n\nXem diff đầy đủ ở tab **Diff** bên phải, duyệt code ở tab **Files**, hoặc gõ lệnh trực tiếp trong tab **Terminal**. Bạn cũng có thể gõ `/` để test luồng `/fix`, `/delegate`, `/audit` hoặc bấm **⌘K**.',
+              },
+            ],
+          },
+          {
+            id: 's_blank',
+            title: 'Phiên mới (Starter)',
+            updatedAt: '5 phút trước',
+            tokens: 0,
+            cost: 0,
+            iterations: 0,
+            maxIterations: 20,
+            gateStatus: 'IDLE',
+            plan: [],
+            diffs: [],
+            events: [],
+            items: [],
+          },
+        ],
+      };
+
+      const cur = () => state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
+
+      // -------------------- Render --------------------
+      function renderAll() {
+        renderRail();
+        renderHeader();
+        renderPlanStrip();
+        renderTimeline();
+        renderAttachedBar();
+        renderComposerControls();
+        renderWorkspacePanel();
+        if (window.lucide) window.lucide.createIcons();
+      }
+
+      function renderRail() {
+        $('branch-name').textContent = state.branch;
+        const s = cur();
+        const totalAdd = s.diffs.reduce((a, d) => a + d.add, 0);
+        const totalDel = s.diffs.reduce((a, d) => a + d.del, 0);
+        $('rail-diff-stat').innerHTML = `<span class="text-emerald-400">+${totalAdd}</span> <span class="text-rose-400">-${totalDel}</span>`;
+
+        const q = state.search.trim().toLowerCase();
+        const filtered = q ? state.sessions.filter((x) => x.title.toLowerCase().includes(q)) : state.sessions;
+        $('session-count').textContent = String(filtered.length);
+        $('session-list').innerHTML = filtered.length
+          ? filtered
+              .map((sess) => {
+                const active = sess.id === state.activeSessionId;
+                return `<div data-sid="${sess.id}" class="session-row group flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 cursor-pointer transition ${
+                  active ? 'bg-hover text-ink' : 'text-inkMuted hover:bg-hover/60 hover:text-ink'
+                }">
+                  <div class="min-w-0 flex-1">
+                    <div class="truncate text-xs">${esc(sess.title)}</div>
+                    <div class="mt-0.5 text-[10px] text-inkFaint">${esc(sess.updatedAt)} · ${sess.tokens.toLocaleString()} tok</div>
+                  </div>
+                  ${
+                    state.sessions.length > 1
+                      ? `<button type="button" data-del-sid="${sess.id}" class="del-sid-btn opacity-0 group-hover:opacity-100 rounded p-1 text-inkFaint hover:text-rose-400 transition" title="Xóa">
+                          <i data-lucide="x" class="h-3 w-3"></i>
+                        </button>`
+                      : ''
+                  }
+                </div>`;
+              })
+              .join('')
+          : '<div class="px-2.5 py-3 text-[11px] text-inkFaint">Không tìm thấy session.</div>';
+      }
+
+      function renderHeader() {
+        const s = cur();
+        $('session-title').textContent = s.title;
+        $('top-usage').textContent = `${s.tokens.toLocaleString()} tok · $${s.cost.toFixed(4)}`;
+
+        const live = $('live-status');
+        if (state.pendingApproval) {
+          live.classList.remove('hidden'); live.classList.add('inline-flex');
+          $('live-status-text').textContent = 'chờ xác nhận';
+        } else if (state.running) {
+          live.classList.remove('hidden'); live.classList.add('inline-flex');
+          $('live-status-text').textContent = 'đang chạy';
+        } else {
+          live.classList.add('hidden'); live.classList.remove('inline-flex');
+        }
+
+        const gd = $('top-gate-dot');
+        const gt = $('top-gate-text');
+        if (s.gateStatus === 'PASS') {
+          gd.className = 'h-1.5 w-1.5 rounded-full bg-emerald-400';
+          gt.textContent = 'gate pass';
+        } else if (s.gateStatus === 'RUNNING') {
+          gd.className = 'h-1.5 w-1.5 rounded-full bg-amber-400 pulse-dot';
+          gt.textContent = 'gate running';
+        } else {
+          gd.className = 'h-1.5 w-1.5 rounded-full bg-neutral-600';
+          gt.textContent = 'gate idle';
+        }
+      }
+
+      function renderPlanStrip() {
+        const s = cur();
+        const strip = $('plan-strip');
+        if (!s.plan || !s.plan.length) {
+          strip.classList.add('hidden');
+          return;
+        }
+        strip.classList.remove('hidden');
+        const done = s.plan.filter((p) => p.status === 'done').length;
+        const activeStep = s.plan.find((p) => p.status === 'active');
+        $('plan-summary').textContent = activeStep
+          ? `Đang làm (${done}/${s.plan.length}): ${activeStep.label}`
+          : `Kế hoạch: ${done}/${s.plan.length} hoàn tất`;
+        $('plan-dots').innerHTML = s.plan
+          .map(
+            (p) => `<span title="${esc(p.label)}" class="h-1.5 w-5 rounded-full ${
+              p.status === 'done' ? 'bg-emerald-400' : p.status === 'active' ? 'bg-amber-400 pulse-dot' : 'bg-lineStrong'
+            }"></span>`
+          )
+          .join('');
+      }
+
+      function renderTimeline() {
+        const s = cur();
+        const root = $('timeline');
+        if (!s.items.length) {
+          root.innerHTML = `
+            <div class="my-auto flex flex-col items-center justify-center gap-6 py-8 text-center">
+              <div class="flex flex-col items-center gap-3">
+                <div class="flex h-11 w-11 items-center justify-center rounded-2xl border border-lineStrong bg-panel text-lg font-bold tracking-tight text-ink shadow-sm">
+                  g
+                </div>
+                <div class="inline-flex items-center gap-1.5 rounded-full border border-line bg-panel px-2.5 py-0.5 font-mono text-[10px] text-inkMuted">
+                  <span class="h-1.5 w-1.5 rounded-full ${state.backendConnected ? (state.backendMode === 'live' ? 'bg-emerald-400' : 'bg-amber-400') : 'bg-neutral-500'}"></span>
+                  <span>${esc(state.project)} · ${esc(state.branch)} · ${state.backendConnected ? (state.backendMode === 'live' ? 'LLM sẵn sàng' : 'Demo Mode (chưa có API Key)') : 'offline preview'}</span>
+                </div>
+                <div class="space-y-1">
+                  <h1 class="text-xl font-semibold tracking-tight text-ink sm:text-2xl">Giao việc cho ${esc(state.project)}</h1>
+                  <p class="max-w-xs text-xs leading-relaxed text-inkMuted sm:max-w-sm">Code, vá diff, chạy kiểm thử và điều phối subagent ngay trong một khung làm việc.</p>
+                </div>
+              </div>
+
+              <div class="grid w-full max-w-md grid-cols-1 gap-2 text-left sm:grid-cols-2">
+                <button type="button" data-cmd="fix" class="empty-chip group flex items-start gap-3 rounded-xl border border-line bg-panel p-3 transition hover:border-lineStrong hover:bg-elevated active:scale-[0.99]">
+                  <span class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-elevated text-inkMuted group-hover:text-ink">
+                    <i data-lucide="wrench" class="h-3.5 w-3.5"></i>
+                  </span>
+                  <div class="min-w-0">
+                    <div class="text-xs font-medium text-ink">Sửa bug &amp; Diff</div>
+                    <div class="mt-0.5 text-[11px] text-inkFaint truncate">Vá code + chạy TestGate</div>
+                  </div>
+                </button>
+                <button type="button" data-cmd="delegate" class="empty-chip group flex items-start gap-3 rounded-xl border border-line bg-panel p-3 transition hover:border-lineStrong hover:bg-elevated active:scale-[0.99]">
+                  <span class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-elevated text-inkMuted group-hover:text-ink">
+                    <i data-lucide="git-branch" class="h-3.5 w-3.5"></i>
+                  </span>
+                  <div class="min-w-0">
+                    <div class="text-xs font-medium text-ink">Subagent song song</div>
+                    <div class="mt-0.5 text-[11px] text-inkFaint truncate">Chia task cho nhiều agent</div>
+                  </div>
+                </button>
+                <button type="button" data-cmd="audit" class="empty-chip group flex items-start gap-3 rounded-xl border border-line bg-panel p-3 transition hover:border-lineStrong hover:bg-elevated active:scale-[0.99]">
+                  <span class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-elevated text-inkMuted group-hover:text-ink">
+                    <i data-lucide="shield-check" class="h-3.5 w-3.5"></i>
+                  </span>
+                  <div class="min-w-0">
+                    <div class="text-xs font-medium text-ink">Audit bảo mật</div>
+                    <div class="mt-0.5 text-[11px] text-inkFaint truncate">Quét quyền MCP &amp; policy</div>
+                  </div>
+                </button>
+                <button type="button" data-cmd="plan" class="empty-chip group flex items-start gap-3 rounded-xl border border-line bg-panel p-3 transition hover:border-lineStrong hover:bg-elevated active:scale-[0.99]">
+                  <span class="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-elevated text-inkMuted group-hover:text-ink">
+                    <i data-lucide="list-checks" class="h-3.5 w-3.5"></i>
+                  </span>
+                  <div class="min-w-0">
+                    <div class="text-xs font-medium text-ink">Lên kế hoạch</div>
+                    <div class="mt-0.5 text-[11px] text-inkFaint truncate">Chia bước trước khi sửa</div>
+                  </div>
+                </button>
+              </div>
+
+              <div class="flex flex-wrap items-center justify-center gap-x-3 gap-y-1 font-mono text-[10px] text-inkFaint">
+                <span><kbd class="rounded border border-line bg-panel px-1 py-0.5 text-inkMuted">@</kbd> gắn file</span>
+                <span><kbd class="rounded border border-line bg-panel px-1 py-0.5 text-inkMuted">/</kbd> lệnh nhanh</span>
+                <span><kbd class="rounded border border-line bg-panel px-1 py-0.5 text-inkMuted">⌘K</kbd> bảng lệnh</span>
+              </div>
+            </div>`;
+          if (window.lucide) window.lucide.createIcons({ root });
+          return;
+        }
+        root.innerHTML = s.items.map(renderItem).join('');
+        $('scroll-area').scrollTop = $('scroll-area').scrollHeight;
+      }
+
+      function renderItem(it) {
+        if (it.kind === 'user') {
+          const pills = (it.files || [])
+            .map((f) => `<span class="rounded bg-panel border border-line px-1.5 py-0.5 font-mono text-[10px] text-inkMuted">@${esc(f.split('/').pop())}</span>`)
+            .join('');
+          return `<div class="rounded-xl border border-line bg-elevated px-4 py-3 space-y-1.5">
+            ${(it.mode || pills) ? `<div class="flex flex-wrap items-center gap-1.5">
+              ${it.mode ? `<span class="rounded bg-hover px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-inkMuted">${esc(it.mode)}</span>` : ''}
+              ${pills}
+            </div>` : ''}
+            <div class="text-[14px] leading-relaxed text-ink">${renderMarkdown(it.text)}</div>
+          </div>`;
+        }
+
+        if (it.kind === 'thought') {
+          return `<div class="my-[-6px]">
+            <button type="button" data-toggle="${it.id}" data-open="${it.open ? 'true' : 'false'}" class="row-trigger flex h-7 items-center gap-2 rounded-md px-1.5 text-left text-xs text-inkFaint hover:text-inkMuted transition">
+              <i data-lucide="sparkles" class="h-3 w-3 shrink-0"></i>
+              <span>Thought for ${esc(it.duration)}</span>
+              <i data-lucide="${it.open ? 'chevron-down' : 'chevron-right'}" class="row-chevron h-3 w-3"></i>
+            </button>
+            ${it.open ? `<div class="mt-1 ml-3 border-l border-line pl-3 text-xs italic leading-relaxed text-inkMuted">${esc(it.text)}</div>` : ''}
+          </div>`;
+        }
+
+        if (it.kind === 'tool') {
+          const dot =
+            it.status === 'running'
+              ? '<span class="h-1.5 w-1.5 rounded-full bg-amber-400 pulse-dot shrink-0"></span>'
+              : it.status === 'denied'
+              ? '<span class="h-1.5 w-1.5 rounded-full bg-rose-400 shrink-0"></span>'
+              : '<span class="h-1.5 w-1.5 rounded-full bg-neutral-500 shrink-0"></span>';
+          const diffBadge = (it.add || it.del)
+            ? `<span class="font-mono text-[10.5px]"><span class="text-emerald-400">+${it.add || 0}</span> <span class="text-rose-400">-${it.del || 0}</span></span>`
+            : `<span class="font-mono text-[10.5px] text-inkFaint">${it.status === 'running' ? '...' : `${it.ms || 20}ms`}</span>`;
+
+          return `<div class="my-[-6px]">
+            <button type="button" data-toggle="${it.id}" data-open="${it.open ? 'true' : 'false'}" class="row-trigger flex h-8 w-full items-center justify-between gap-2 rounded-md px-1.5 text-left hover:bg-white/[0.03] transition">
+              <div class="flex items-center gap-2 min-w-0">
+                ${dot}
+                <span class="text-xs font-medium text-neutral-300 shrink-0">${esc(it.verb)}</span>
+                <span class="truncate font-mono text-xs text-inkMuted">${esc(it.target)}</span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                ${diffBadge}
+                <i data-lucide="${it.open ? 'chevron-down' : 'chevron-right'}" class="row-chevron h-3.5 w-3.5 text-inkFaint"></i>
+              </div>
+            </button>
+            ${
+              it.open
+                ? it.diff
+                  ? `<div class="mt-1 mb-1.5 ml-3 overflow-hidden rounded-lg border border-line bg-rail">${renderDiffLines(it.diff)}</div>`
+                  : `<div class="mt-1 mb-1.5 ml-3 border-l border-line pl-3 space-y-1.5 font-mono text-[11px]">
+                      <pre class="rounded-lg bg-rail border border-line p-2 text-inkMuted">${esc(JSON.stringify(it.input, null, 2))}</pre>
+                      ${it.output ? `<pre class="rounded-lg bg-rail border border-line p-2 text-neutral-300">${esc(it.output)}</pre>` : ''}
+                    </div>`
+                : ''
+            }
+          </div>`;
+        }
+
+        if (it.kind === 'testgate') {
+          const ok = it.status === 'pass';
+          return `<div class="my-[-6px]">
+            <button type="button" data-toggle="${it.id}" data-open="${it.open ? 'true' : 'false'}" class="row-trigger flex h-8 w-full items-center justify-between gap-2 rounded-md px-1.5 text-left hover:bg-white/[0.03] transition">
+              <div class="flex items-center gap-2 min-w-0">
+                <i data-lucide="${ok ? 'check' : 'alert-circle'}" class="h-3.5 w-3.5 ${ok ? 'text-emerald-400' : 'text-rose-400'} shrink-0"></i>
+                <span class="text-xs font-medium text-neutral-300">TestGate</span>
+                <span class="truncate font-mono text-xs text-inkMuted">${esc(it.commands.map((c) => c.cmd.split(' ')[0]).join(', '))}</span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="font-mono text-[10.5px] ${ok ? 'text-emerald-400' : 'text-rose-400'}">${ok ? 'passed' : 'failed'} · ${esc(it.attempt)}</span>
+                <i data-lucide="${it.open ? 'chevron-down' : 'chevron-right'}" class="row-chevron h-3.5 w-3.5 text-inkFaint"></i>
+              </div>
+            </button>
+            ${
+              it.open
+                ? `<div class="mt-1 mb-1.5 ml-3 border-l border-line pl-3 space-y-1 font-mono text-[11px]">
+                    ${it.commands
+                      .map(
+                        (c) => `<div class="rounded-lg bg-rail border border-line px-2.5 py-1.5">
+                          <div class="flex justify-between gap-2"><span class="text-neutral-300">$ ${esc(c.cmd)}</span><span class="${c.exit === 0 ? 'text-emerald-400' : 'text-rose-400'}">exit ${c.exit}</span></div>
+                          <div class="text-inkFaint mt-0.5">${esc(c.tail)}</div>
+                        </div>`
+                      )
+                      .join('')}
+                  </div>`
+                : ''
+            }
+          </div>`;
+        }
+
+        if (it.kind === 'subagent') {
+          return `<div class="ml-1.5 border-l border-lineStrong pl-3 py-0.5 space-y-1">
+            <div class="flex items-center justify-between text-xs gap-2">
+              <span class="font-mono text-neutral-200 truncate">@${esc(it.name)} <span class="text-inkFaint font-sans">· ${esc(it.task)}</span></span>
+              <span class="font-mono text-[10.5px] text-inkFaint shrink-0">${esc(it.status)}</span>
+            </div>
+            <div class="space-y-0.5 text-xs text-inkMuted">${it.steps.map((st) => `<div>— ${esc(st)}</div>`).join('')}</div>
+          </div>`;
+        }
+
+        if (it.kind === 'approval') {
+          const d = it.decision;
+          return `<div class="rounded-xl border border-lineStrong border-l-2 ${
+            d === 'approved' ? 'border-l-emerald-400' : d === 'denied' ? 'border-l-rose-400' : 'border-l-amber-400'
+          } bg-elevated px-4 py-3 space-y-2">
+            <div class="flex items-center justify-between text-xs">
+              <span class="font-medium text-ink">${d === 'approved' ? 'Đã cho phép chạy lệnh' : d === 'denied' ? 'Đã từ chối lệnh' : 'Xác nhận chạy lệnh shell?'}</span>
+              <span class="font-mono text-[11px] text-inkFaint">${esc(it.tool)}</span>
+            </div>
+            <pre class="rounded-lg bg-rail border border-line px-3 py-2 font-mono text-xs text-neutral-200">$ ${esc(it.command)}</pre>
+            ${
+              !d
+                ? `<div class="flex items-center gap-2">
+                    <button type="button" data-approve="${it.id}" class="approve-btn rounded-lg bg-ink px-3 py-1 text-xs font-medium text-canvas hover:bg-neutral-300 transition">Allow</button>
+                    <button type="button" data-deny="${it.id}" class="deny-btn rounded-lg border border-lineStrong px-3 py-1 text-xs font-medium text-inkMuted hover:bg-hover hover:text-ink transition">Deny</button>
+                  </div>`
+                : ''
+            }
+          </div>`;
+        }
+
+        if (it.kind === 'assistant') {
+          return `<div class="px-1 text-[14.5px] leading-7 text-neutral-200 ${it.streaming ? 'typing-cursor' : ''}">${renderMarkdown(it.text)}</div>`;
+        }
+
+        if (it.kind === 'system') {
+          return `<div class="text-center text-[11px] text-inkFaint">${esc(it.text)}</div>`;
+        }
+        return '';
+      }
+
+      function renderAttachedBar() {
+        const bar = $('attached-files-bar');
+        if (!state.attachedFiles.length) {
+          bar.classList.add('hidden');
+          bar.classList.remove('flex');
+          return;
+        }
+        bar.classList.remove('hidden');
+        bar.classList.add('flex');
+        bar.innerHTML = state.attachedFiles
+          .map(
+            (f) => `<span class="inline-flex items-center gap-1 rounded-md border border-lineStrong bg-panel px-2 py-0.5 font-mono text-[10.5px] text-neutral-300">
+              @${esc(f.split('/').pop())}
+              <button type="button" data-unattach="${esc(f)}" class="unattach-btn text-inkFaint hover:text-ink">×</button>
+            </span>`
+          )
+          .join('');
+      }
+
+      function renderComposerControls() {
+        const modeMap = { build: 'Build', plan: 'Plan', review: 'Review' };
+        if ($('mode-label')) $('mode-label').textContent = modeMap[state.mode] || state.mode;
+        if ($('model-label')) $('model-label').textContent = state.model;
+        $('policy-dot').className = state.policy === 'ask' ? 'h-1.5 w-1.5 rounded-full bg-amber-400' : 'h-1.5 w-1.5 rounded-full bg-emerald-400';
+        $('policy-text').textContent = state.policy === 'ask' ? 'Ask shell' : 'Auto-allow';
+        const stop = $('stop-btn');
+        const send = $('send-btn');
+        if (state.running) {
+          stop.classList.remove('hidden'); stop.classList.add('inline-flex');
+          send.disabled = true;
+        } else {
+          stop.classList.add('hidden'); stop.classList.remove('inline-flex');
+          send.disabled = false;
+        }
+      }
+
+      function renderTasksPane() {
+        const s = cur();
+        if (!Array.isArray(s.plan)) s.plan = [];
+        const total = s.plan.length;
+        const done = s.plan.filter((p) => p.status === 'done').length;
+        if ($('tab-tasks-count')) $('tab-tasks-count').textContent = String(total);
+        if ($('tasks-progress-text')) $('tasks-progress-text').textContent = `${done}/${total} hoàn tất`;
+        if ($('tasks-progress-bar')) $('tasks-progress-bar').style.width = total ? `${Math.round((done / total) * 100)}%` : '0%';
+        const root = $('tasks-list');
+        if (!root) return;
+        if (!total) {
+          root.innerHTML = `<div class="rounded-xl border border-dashed border-line p-5 text-center text-xs text-inkFaint">Chưa có task nào cho phiên này.<br><span class="text-[11px]">Thêm bước ở ô trên hoặc chạy /plan trong chat.</span></div>`;
+          return;
+        }
+        root.innerHTML = s.plan.map((p, i) => {
+          const isDone = p.status === 'done';
+          const isAct = p.status === 'active';
+          const icon = isDone
+            ? '<span class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-emerald-500/20 text-emerald-400"><svg class="h-2.5 w-2.5" fill="none" stroke="currentColor" stroke-width="2.6" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg></span>'
+            : isAct
+            ? '<span class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-amber-400/70 bg-amber-400/10"><span class="h-1.5 w-1.5 rounded-full bg-amber-400"></span></span>'
+            : '<span class="flex h-4 w-4 shrink-0 items-center justify-center rounded-full border border-lineStrong"></span>';
+          const badge = isDone ? 'done' : isAct ? 'doing' : 'todo';
+          return `<div class="group flex items-start gap-2.5 rounded-xl border border-line bg-panel px-3 py-2.5 transition hover:border-lineStrong">
+            <button type="button" data-cycle-task="${i}" class="task-cycle mt-0.5 shrink-0" title="Đổi trạng thái (todo → doing → done)">${icon}</button>
+            <div class="min-w-0 flex-1">
+              <div class="text-xs leading-snug ${isDone ? 'line-through text-inkFaint' : 'text-ink'}">${esc(p.label)}</div>
+              <div class="mt-1 flex items-center gap-2 font-mono text-[10px]">
+                <span class="${isDone ? 'text-emerald-400' : isAct ? 'text-amber-400' : 'text-inkFaint'}">${badge}</span>
+                ${!isDone ? `<button type="button" data-run-task="${i}" class="task-run text-inkMuted hover:text-ink transition">Giao Gow →</button>` : ''}
+              </div>
+            </div>
+            <button type="button" data-del-task="${i}" class="task-del shrink-0 rounded p-0.5 text-inkFaint hover:text-rose-400" title="Xóa task">×</button>
+          </div>`;
+        }).join('');
+      }
+
+      function renderWorkspacePanel() {
+        const s = cur();
+        $('tab-diff-count').textContent = String(s.diffs.length);
+        renderTasksPane();
+        $('files-root-label').textContent = `${state.project} /`;
+
+        // Diffs
+        $('pane-changes').innerHTML = s.diffs.length
+          ? s.diffs
+              .map(
+                (d) => `<div class="overflow-hidden rounded-xl border border-line bg-panel">
+                  <div class="flex items-center justify-between gap-2 border-b border-line px-3 py-2 text-xs">
+                    <span class="font-mono text-neutral-200 truncate">${esc(d.file)}</span>
+                    <span class="font-mono text-[10.5px] shrink-0"><span class="text-emerald-400">+${d.add}</span> <span class="text-rose-400">-${d.del}</span></span>
+                  </div>
+                  <div class="py-1">${renderDiffLines(d.lines)}</div>
+                </div>`
+              )
+              .join('')
+          : '<div class="py-12 text-center text-xs text-inkFaint">Chưa có thay đổi file trong phiên này.</div>';
+
+        // Files
+        const filesList = state.workspaceFiles.length ? state.workspaceFiles : WORKSPACE_FILES;
+        $('file-tree').innerHTML = filesList.map((f) => {
+          const active = f.path === state.selectedFile;
+          return `<button type="button" data-open-file="${esc(f.path)}" class="file-row flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition ${
+            active ? 'bg-hover text-ink' : 'text-inkMuted hover:bg-hover/50 hover:text-ink'
+          }">
+            <span class="truncate">${esc(f.path)}</span>
+            <span class="text-[10px] text-inkFaint shrink-0">+@</span>
+          </button>`;
+        }).join('');
+        const currentPath = state.selectedFile || (filesList[0] ? filesList[0].path : '');
+        const previewContent = currentPath
+          ? (state.fileCache[currentPath] ?? 'Đang tải nội dung file...')
+          : 'Không có file nào trong workspace.';
+        $('file-preview').innerHTML = currentPath
+          ? `<div class="mb-2 flex items-center justify-between border-b border-line pb-2 text-[11px]">
+              <span class="text-neutral-300 truncate">${esc(currentPath)}</span>
+              <button type="button" data-attach-file="${esc(currentPath)}" class="attach-from-preview shrink-0 rounded border border-line bg-elevated px-2 py-0.5 text-[10px] text-inkMuted hover:text-ink">Gắn @context</button>
+            </div><pre class="text-neutral-300">${esc(previewContent)}</pre>`
+          : '<div class="py-8 text-center text-xs text-inkFaint">Không có file nào.</div>';
+
+        // Terminal
+        $('term-output').innerHTML = state.terminal
+          .map(
+            (t) => `<div class="space-y-0.5">
+              <div class="text-neutral-200"><span class="text-emerald-400">$</span> ${esc(t.cmd)}</div>
+              <pre class="text-inkMuted pl-3">${esc(t.out)}</pre>
+            </div>`
+          )
+          .join('');
+        $('term-output').scrollTop = $('term-output').scrollHeight;
+
+        // Events
+        $('ev-tokens').textContent = s.tokens.toLocaleString();
+        $('ev-cost').textContent = `$${s.cost.toFixed(4)}`;
+        $('ev-iters').textContent = `${s.iterations}/${s.maxIterations}`;
+        $('sse-list').innerHTML = s.events.length
+          ? s.events
+              .slice()
+              .reverse()
+              .map(
+                (ev) => `<div class="rounded-md border border-line bg-elevated p-2">
+                  <div class="flex justify-between"><span class="text-ink">${esc(ev.type)}</span><span class="text-inkFaint text-[10px]">${esc(ev.ts)}</span></div>
+                  <div class="mt-0.5 text-[10.5px] text-inkMuted break-all">${esc(JSON.stringify(ev.payload))}</div>
+                </div>`
+              )
+              .join('')
+          : '<div class="p-2 text-inkFaint font-sans">Chưa có sự kiện nào.</div>';
+      }
+
+      function switchPanelTab(tab) {
+        state.panelTab = tab;
+        document.querySelectorAll('.ptab').forEach((b) => {
+          const active = b.getAttribute('data-ptab') === tab;
+          b.className = active
+            ? 'ptab shrink-0 rounded-md px-2.5 py-1 text-xs font-medium bg-hover text-ink'
+            : 'ptab shrink-0 rounded-md px-2.5 py-1 text-xs font-medium text-inkMuted hover:text-ink';
+        });
+        document.querySelectorAll('.wpane').forEach((p) => {
+          p.classList.add('hidden');
+          p.classList.remove('flex');
+        });
+        const target = $(`pane-${tab}`);
+        target.classList.remove('hidden');
+        if (['files', 'tasks', 'terminal', 'events'].includes(tab)) target.classList.add('flex');
+      }
+
+      function emit(s, type, payload) {
+        s.events.push({ ts: new Date().toTimeString().slice(0, 8), type, payload });
+        renderWorkspacePanel();
+      }
+
+      function attachFile(path) {
+        if (!state.attachedFiles.includes(path)) {
+          state.attachedFiles.push(path);
+          renderAttachedBar();
+          toast(`Đã gắn @${path.split('/').pop()}`);
+        }
+      }
+
+      // -------------------- Live Backend Helpers --------------------
+      async function loadWorkspaceFile(path) {
+        if (!path || !state.backendConnected) return;
+        if (Object.prototype.hasOwnProperty.call(state.fileCache, path)) return;
+        try {
+          const data = await fetchFileContent(path);
+          state.fileCache[path] = data.content || '';
+          renderWorkspacePanel();
+        } catch (err) {
+          state.fileCache[path] = `Lỗi đọc file: ${err.message}`;
+          renderWorkspacePanel();
+        }
+      }
+
+      async function refreshDiffsFromBackend() {
+        if (!state.backendConnected) return;
+        try {
+          const [diffRes, wsRes] = await Promise.all([fetchDiffs(), fetchWorkspace()]);
+          const s = cur();
+          s.diffs = Array.isArray(diffRes.diffs) ? diffRes.diffs : [];
+          if (wsRes && wsRes.branch) state.branch = wsRes.branch;
+          if (wsRes && wsRes.project) state.project = wsRes.project;
+          renderRail();
+          renderWorkspacePanel();
+        } catch (_) {}
+      }
+
+      async function persistSettingsBundle(silent = false) {
+        if (!state.backendConnected) return;
+        try {
+          const res = await saveSettings({
+            model: state.model,
+            policy: state.policy,
+            settings: state.settings,
+            subagents: state.subagents,
+            secrets: state.secrets,
+            integrations: state.integrations,
+            mcpServers: state.mcpServers,
+          });
+          if (res && res.settings) state.settings = { ...state.settings, ...res.settings };
+          if (res && Array.isArray(res.secrets)) state.secrets = res.secrets;
+          if (res && typeof res.llmConfigured === 'boolean') {
+            state.backendMode = res.llmConfigured ? 'live' : 'demo';
+            updateApiStatusCard();
+          }
+          if (!silent) toast('Đã lưu Settings vào server');
+        } catch (err) {
+          toast(`Lỗi lưu settings: ${err.message}`);
+        }
+      }
+
+      function syncSessionPlan(s) {
+        if (!state.backendConnected || !s) return;
+        updateSession(s.id, { plan: s.plan || [] }).catch(() => {});
+      }
+
+      function updateApiStatusCard() {
+        const el = $('api-status-card');
+        if (!el) return;
+        if (!state.backendConnected) {
+          el.innerHTML = 'Đang chạy <strong class="text-ink">chế độ xem trước offline</strong> (chưa thấy server FastAPI ở <code class="font-mono text-ink">/api</code>).';
+        } else if (state.backendMode === 'live') {
+          el.innerHTML = 'Đã kết nối <strong class="text-emerald-400">Live LLM + FastAPI SSE</strong> trên workspace <code class="font-mono text-ink">' + esc(state.project) + '</code>.';
+        } else {
+          el.innerHTML = 'Đã kết nối <strong class="text-amber-400">FastAPI SSE (Demo Mode)</strong> trên workspace <code class="font-mono text-ink">' + esc(state.project) + '</code>. Mở <strong>Settings → LLM</strong> để nhập API Key chạy model thật.';
+        }
+      }
+
+      // -------------------- Agent Execution (Live SSE + Offline Fallback) --------------------
+      function wait(ms) {
+        return new Promise((resolve) => {
+          const t = setTimeout(() => {
+            state.timers = state.timers.filter((x) => x !== t);
+            resolve();
+          }, ms);
+          state.timers.push(t);
+        });
+      }
+
+      function cancelRun() {
+        state.timers.forEach((t) => clearTimeout(t));
+        state.timers = [];
+        const s = cur();
+        if (state.backendConnected) {
+          if (state.abortController) {
+            state.abortController.abort();
+            state.abortController = null;
+          }
+          cancelSessionRun(s.id).catch(() => {});
+        }
+        if (state.pendingApproval) {
+          state.pendingApproval.resolve('cancelled');
+          state.pendingApproval = null;
+        }
+        state.running = false;
+        s.items.forEach((it) => {
+          if (it.streaming) it.streaming = false;
+          if (it.status === 'running') it.status = 'denied';
+        });
+        s.items.push({ id: uid('sys'), kind: 'system', text: 'Đã dừng lượt chạy.' });
+        emit(s, 'agent.cancelled', { reason: 'user' });
+        renderAll();
+      }
+
+      async function streamText(s, fullText) {
+        const msg = { id: uid('a'), kind: 'assistant', text: '', streaming: true };
+        s.items.push(msg);
+        renderTimeline();
+        const words = fullText.split(' ');
+        for (let i = 0; i < words.length; i++) {
+          if (!state.running) return;
+          msg.text += (i === 0 ? '' : ' ') + words[i];
+          if (i % 3 === 0 || i === words.length - 1) renderTimeline();
+          await wait(20);
+        }
+        msg.streaming = false;
+        renderTimeline();
+      }
+
+      async function askApproval(s, tool, command) {
+        if (state.policy === 'auto') {
+          emit(s, 'permission.auto_allowed', { tool, command });
+          return 'approved';
+        }
+        const item = { id: uid('ap'), kind: 'approval', tool, command, decision: null };
+        s.items.push(item);
+        emit(s, 'permission.requested', { tool, command });
+        renderAll();
+        return new Promise((resolve) => {
+          state.pendingApproval = {
+            id: item.id,
+            resolve: (dec) => {
+              item.decision = dec === 'approved' ? 'approved' : 'denied';
+              state.pendingApproval = null;
+              emit(s, dec === 'approved' ? 'permission.approved' : 'permission.denied', { tool });
+              renderAll();
+              resolve(dec);
+            },
+          };
+        });
+      }
+
+      async function runBackendFlow(s, prompt, attached) {
+        state.running = true;
+        state.abortController = new AbortController();
+        const userItem = { id: uid('u'), kind: 'user', mode: state.mode, files: attached, text: prompt };
+        if (!s.items.length) s.title = prompt.slice(0, 36) + (prompt.length > 36 ? '…' : '');
+        s.updatedAt = 'vừa xong';
+        s.items.push(userItem);
+        renderAll();
+
+        let activeAssistant = null;
+        try {
+          await sendPromptStream({
+            sessionId: s.id,
+            prompt,
+            mode: state.mode,
+            model: state.model,
+            policy: state.policy,
+            files: attached,
+            signal: state.abortController.signal,
+            onEvent: (frame) => {
+              if (!frame || !frame.type) return;
+              const evType = frame.type;
+              const p = frame.payload || {};
+              s.events.push({ ts: frame.ts || new Date().toTimeString().slice(0, 8), type: evType, payload: p });
+
+              if (evType === 'agent.start') {
+                if (p.title) s.title = p.title;
+              } else if (evType === 'agent.turn_started') {
+                if (typeof p.iteration === 'number') s.iterations = p.iteration;
+                if (typeof p.maxIterations === 'number') s.maxIterations = p.maxIterations;
+              } else if (evType === 'tool.started') {
+                s.items.push({
+                  id: p.id || uid('t'),
+                  kind: 'tool',
+                  verb: p.verb || p.tool || 'Tool',
+                  target: p.target || '',
+                  status: 'running',
+                  ms: 0,
+                  input: p.input || {},
+                  output: '',
+                  open: false,
+                });
+              } else if (evType === 'tool.finished') {
+                const target = s.items.find((x) => x.id === p.id);
+                if (target) {
+                  target.status = p.status || (p.isError ? 'denied' : 'done');
+                  target.ms = p.ms || 1;
+                  target.output = p.output || '';
+                }
+              } else if (evType === 'permission.requested') {
+                const apId = p.approvalId || uid('ap');
+                const apItem = {
+                  id: apId,
+                  kind: 'approval',
+                  tool: p.tool || 'run_shell',
+                  command: p.command || '',
+                  decision: null,
+                };
+                s.items.push(apItem);
+                state.pendingApproval = {
+                  id: apId,
+                  resolve: (dec) => {
+                    if (dec === 'cancelled') return;
+                    const normalized = dec === 'approved' ? 'approved' : 'denied';
+                    apItem.decision = normalized;
+                    state.pendingApproval = null;
+                    renderAll();
+                    resolveApproval(s.id, apId, normalized).catch((err) => {
+                      toast(`Lỗi gửi xác nhận: ${err.message}`);
+                    });
+                  },
+                };
+              } else if (evType === 'permission.resolved') {
+                const ap = s.items.find((x) => x.id === p.approvalId);
+                if (ap) ap.decision = p.decision;
+                if (state.pendingApproval && state.pendingApproval.id === p.approvalId) {
+                  state.pendingApproval = null;
+                }
+              } else if (evType === 'agent.text_delta') {
+                if (!activeAssistant || (p.id && activeAssistant.id !== p.id)) {
+                  activeAssistant = { id: p.id || uid('a'), kind: 'assistant', text: '', streaming: true };
+                  s.items.push(activeAssistant);
+                }
+                activeAssistant.text += p.delta || '';
+              } else if (evType === 'llm.usage') {
+                if (typeof p.tokens === 'number') s.tokens = p.tokens;
+                if (typeof p.cost === 'number') s.cost = p.cost;
+              } else if (evType === 'agent.plan_created' && Array.isArray(p.plan)) {
+                s.plan = p.plan;
+              } else if (evType === 'verification.completed') {
+                if (p.gateStatus) s.gateStatus = p.gateStatus;
+                if (p.item) s.items.push(p.item);
+              } else if (evType === 'agent.done') {
+                if (activeAssistant) activeAssistant.streaming = false;
+                if (typeof p.tokens === 'number') s.tokens = p.tokens;
+                if (typeof p.cost === 'number') s.cost = p.cost;
+                if (typeof p.iterations === 'number') s.iterations = p.iterations;
+                if (p.gateStatus) s.gateStatus = p.gateStatus;
+                if (Array.isArray(p.diffs)) s.diffs = p.diffs;
+              } else if (evType === 'agent.error') {
+                if (activeAssistant) activeAssistant.streaming = false;
+                s.items.push({ id: uid('sys'), kind: 'system', text: `Lỗi: ${p.error || 'Unknown error'}` });
+              }
+              renderAll();
+            },
+          });
+        } catch (err) {
+          if (err && err.name !== 'AbortError') {
+            s.items.push({ id: uid('sys'), kind: 'system', text: `Lỗi kết nối server: ${err.message}` });
+          }
+        } finally {
+          if (activeAssistant) activeAssistant.streaming = false;
+          state.abortController = null;
+          state.pendingApproval = null;
+          state.running = false;
+          renderAll();
+          refreshDiffsFromBackend();
+        }
+      }
+
+      async function runFlow(prompt, cmd = null) {
+        if (state.running) return;
+        const s = cur();
+        if (cmd === 'compact') {
+          if (state.backendConnected) {
+            try {
+              const updated = await compactSession(s.id);
+              Object.assign(s, updated);
+              renderAll();
+              toast('Đã nén context');
+            } catch (err) {
+              toast(`Lỗi nén context: ${err.message}`);
+            }
+            return;
+          }
+          const before = s.tokens;
+          s.tokens = Math.max(450, Math.round(before * 0.35));
+          s.items.push({ id: uid('sys'), kind: 'system', text: `Đã nén context: ${before.toLocaleString()} → ${s.tokens.toLocaleString()} tokens.` });
+          emit(s, 'context.compacted', { before, after: s.tokens });
+          renderAll();
+          return;
+        }
+
+        const attached = [...state.attachedFiles];
+        state.attachedFiles = [];
+        if (state.backendConnected) {
+          await runBackendFlow(s, prompt, attached);
+          return;
+        }
+
+        if (!s.items.length) s.title = prompt.slice(0, 32) + (prompt.length > 32 ? '…' : '');
+        s.updatedAt = 'vừa xong';
+        s.items.push({ id: uid('u'), kind: 'user', mode: state.mode, files: attached, text: prompt });
+        state.running = true;
+        emit(s, 'agent.start', { mode: state.mode, model: state.model, attached });
+        renderAll();
+
+        const lower = prompt.toLowerCase();
+        const sc =
+          cmd ||
+          (lower.includes('subagent') || lower.includes('delegate')
+            ? 'delegate'
+            : lower.includes('audit') || lower.includes('mcp')
+            ? 'audit'
+            : 'fix');
+
+        try {
+          if (sc === 'fix') {
+            s.plan = [
+              { label: 'Đọc retry_policy.py', status: 'active' },
+              { label: 'Áp dụng patch hủy async', status: 'pending' },
+              { label: 'Chạy TestGateVerifier', status: 'pending' },
+            ];
+            renderPlanStrip();
+            await wait(300);
+            if (!state.running) return;
+            s.items.push({
+              id: uid('th'),
+              kind: 'thought',
+              duration: '0.9s',
+              open: false,
+              text: 'Hàm sleep_backoff chưa kiểm tra cancel_event trong lúc chờ async. Cần đổi sang asyncio.wait_for và xác nhận bằng pytest.',
+            });
+            s.items.push({
+              id: uid('t'),
+              kind: 'tool',
+              verb: 'Read',
+              target: 'kinetic_sdk/agent/retry_policy.py',
+              status: 'done',
+              ms: 17,
+              input: { path: 'kinetic_sdk/agent/retry_policy.py' },
+              output: 'def sleep_backoff(delay, cancel_event): time.sleep(delay)',
+              open: false,
+            });
+            s.plan[0].status = 'done';
+            s.plan[1].status = 'active';
+            s.iterations += 1;
+            s.tokens += 540;
+            s.cost += 0.0024;
+            renderAll();
+
+            await wait(380);
+            if (!state.running) return;
+            const diffLines = [
+              '@@ -12,4 +12,7 @@ async def sleep_backoff_async(',
+              '-    await asyncio.sleep(delay)',
+              '-    return True',
+              '+    try:',
+              '+        await asyncio.wait_for(cancel_event.wait(), timeout=delay)',
+              '+        return False',
+              '+    except asyncio.TimeoutError:',
+              '+        return True',
+            ];
+            s.items.push({
+              id: uid('t'),
+              kind: 'tool',
+              verb: 'Patch',
+              target: 'kinetic_sdk/agent/retry_policy.py',
+              status: 'done',
+              ms: 29,
+              add: 5,
+              del: 2,
+              diff: diffLines,
+              open: true,
+            });
+            const existingDiff = s.diffs.find((d) => d.file === 'kinetic_sdk/agent/retry_policy.py');
+            if (!existingDiff) {
+              s.diffs.push({ file: 'kinetic_sdk/agent/retry_policy.py', add: 5, del: 2, lines: diffLines });
+            }
+            s.plan[1].status = 'done';
+            s.plan[2].status = 'active';
+            s.iterations += 1;
+            emit(s, 'tool.result', { tool: 'apply_patch', file: 'kinetic_sdk/agent/retry_policy.py' });
+            switchPanelTab('changes');
+            renderAll();
+
+            const dec = await askApproval(s, 'run_shell', 'pytest -q tests/test_agent_async_parity.py && ruff check .');
+            if (!state.running || dec === 'cancelled') return;
+
+            if (dec === 'denied') {
+              await streamText(s, 'Đã giữ bản vá trong tab **Diff**, nhưng bỏ qua chạy `pytest` vì bạn đã từ chối quyền shell.');
+            } else {
+              s.gateStatus = 'RUNNING';
+              renderHeader();
+              await wait(600);
+              if (!state.running) return;
+              s.gateStatus = 'PASS';
+              s.plan[2].status = 'done';
+              s.items.push({
+                id: uid('tg'),
+                kind: 'testgate',
+                attempt: '1/2',
+                status: 'pass',
+                open: false,
+                commands: [
+                  { cmd: 'pytest -q tests/test_agent_async_parity.py', exit: 0, tail: '19 passed in 0.38s' },
+                  { cmd: 'ruff check .', exit: 0, tail: 'All checks passed!' },
+                ],
+              });
+              state.terminal.push({ cmd: 'pytest -q tests/test_agent_async_parity.py', out: '19 passed in 0.38s' });
+              s.iterations += 1;
+              s.tokens += 860;
+              s.cost += 0.0038;
+              emit(s, 'verification.passed', { gate: 'TestGateVerifier' });
+              renderAll();
+              await streamText(s, 'Đã vá xong `retry_policy.py` (xem diff chi tiết ở tab **Diff** bên phải) và pass **TestGateVerifier**.');
+            }
+          } else if (sc === 'delegate') {
+            s.plan = [
+              { label: 'Chạy @researcher', status: 'active' },
+              { label: 'Chạy @coder', status: 'pending' },
+            ];
+            renderPlanStrip();
+            await wait(320);
+            if (!state.running) return;
+            s.items.push({
+              id: uid('sub'),
+              kind: 'subagent',
+              name: 'researcher',
+              task: 'Xác định slice tiếp theo của ADR-0010',
+              status: '390ms',
+              steps: ['Đọc docs/architecture/0010-shared-agent-loop.md', 'Đề xuất port tool_batch và call_llm.'],
+            });
+            s.plan[0].status = 'done';
+            s.plan[1].status = 'active';
+            emit(s, 'subagent.completed', { name: 'researcher' });
+            renderAll();
+
+            await wait(420);
+            if (!state.running) return;
+            s.items.push({
+              id: uid('sub'),
+              kind: 'subagent',
+              name: 'coder',
+              task: 'Thiết kế effect tuple cho tool_batch',
+              status: '480ms',
+              steps: ['Yield ("run_tools", calls, timeout) từ loop_steps.py'],
+            });
+            s.plan[1].status = 'done';
+            s.iterations += 2;
+            s.tokens += 1180;
+            s.cost += 0.0052;
+            emit(s, 'subagent.completed', { name: 'coder' });
+            renderAll();
+            await streamText(s, 'Cả hai subagent đã hoàn tất: ưu tiên tách `tool_batch` sang `loop_steps.py` để giảm thêm ~140 dòng trùng lặp giữa `Agent` và `AsyncAgent`.');
+          } else {
+            await wait(280);
+            if (!state.running) return;
+            s.items.push({
+              id: uid('t'),
+              kind: 'tool',
+              verb: 'Grep',
+              target: 'require_tenant_scope|authorized= (kinetic_sdk/agent)',
+              status: 'done',
+              ms: 14,
+              input: { pattern: 'require_tenant_scope|authorized=' },
+              output: 'enterprise_security/security.py:142: require_tenant_scope=True\nintegrations/integrations.py:218: # caller boolean removed',
+              open: false,
+            });
+            s.iterations += 1;
+            s.tokens += 520;
+            s.cost += 0.0022;
+            emit(s, 'tool.result', { tool: 'grep_contents', matches: 2 });
+            renderAll();
+            await streamText(s, 'Audit nhanh bảo mật **Gow**:\n- **MCP & A2A**: đã bỏ cờ `allowed=True`/`authorized=True` từ caller; thiếu `authorizer` tự động **DENY**.\n- **Tenant isolation**: tài nguyên chưa đăng ký bị chặn fail-closed.');
+          }
+          if (state.running) emit(s, 'agent.done', { tokens: s.tokens });
+        } finally {
+          state.running = false;
+          renderAll();
+        }
+      }
+
+      // -------------------- Command Palette & Settings --------------------
+      const COMMANDS = [
+        { label: 'Tạo phiên mới', hint: 'Session', action: () => $('new-session-btn').click() },
+        { label: '/fix — Sửa bug + Diff + TestGate', hint: 'Run', action: () => runFlow('Sửa bug cancellation trong retry_policy.py', 'fix') },
+        { label: '/delegate — Gọi Subagent song song', hint: 'Run', action: () => runFlow('Phân tích slice 2 ADR-0010 bằng subagent', 'delegate') },
+        { label: '/audit — Quét bảo mật MCP & Tenant', hint: 'Run', action: () => runFlow('Audit bảo mật MCP và tenant isolation', 'audit') },
+        { label: '/compact — Nén context window', hint: 'Context', action: () => runFlow('/compact', 'compact') },
+        { label: 'Mở tab Diff / Changes', hint: 'Panel', action: () => switchPanelTab('changes') },
+        { label: 'Mở tab Files browser', hint: 'Panel', action: () => switchPanelTab('files') },
+        { label: 'Mở tab Terminal', hint: 'Panel', action: () => switchPanelTab('terminal') },
+        { label: 'Mở Settings & MCP Servers', hint: 'Config', action: () => openSettings(true) },
+      ];
+
+      function renderCmdk(filter = '') {
+        const q = filter.trim().toLowerCase();
+        const rows = COMMANDS.filter((c) => c.label.toLowerCase().includes(q));
+        $('cmdk-list').innerHTML = rows
+          .map(
+            (c, i) => `<button type="button" data-cmdk-idx="${COMMANDS.indexOf(c)}" class="cmdk-row flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-neutral-200 hover:bg-hover transition">
+              <span>${esc(c.label)}</span>
+              <span class="font-mono text-[10px] text-inkFaint">${esc(c.hint)}</span>
+            </button>`
+          )
+          .join('') || '<div class="px-3 py-4 text-center text-inkFaint">Không có lệnh khớp.</div>';
+      }
+
+      function openCmdk(open) {
+        const m = $('cmdk-modal');
+        m.classList.toggle('hidden', !open);
+        m.classList.toggle('flex', open);
+        if (open) {
+          $('cmdk-input').value = '';
+          renderCmdk('');
+          setTimeout(() => $('cmdk-input').focus(), 20);
+        }
+      }
+
+      // Toàn bộ 27 provider từ OpenHands src/utils/map-provider.ts + DeepSeek (Gow)
+      // Imported from ./data/providers.js
+
+      // Imported from ./data/settings-meta.js
+
+      let settingsDraft = null;
+
+      function applyThemePreview(theme) {
+        const map = {
+          neutral: '#0b0b0b',
+          deepsea: '#0a1019',
+          paper: '#171310',
+        };
+        document.body.style.background = map[theme] || '#0b0b0b';
+      }
+
+      function updateSettingsDirty(dirty) {
+        state.settingsDirty = dirty;
+        $('settings-save-btn').disabled = !dirty;
+        $('settings-reset-btn').disabled = !dirty;
+        $('settings-dirty-note').textContent = dirty ? 'Có thay đổi chưa lưu.' : 'Đã đồng bộ với cấu hình hiện tại.';
+        $('settings-dirty-note').className = dirty ? 'text-[11px] text-amber-400' : 'text-[11px] text-inkFaint';
+      }
+
+
+      let activePicker = null;
+      function customSelectBtn(pickerKey, currentLabel, mono = false, compact = false, surface = 'bg-panel') {
+        const pad = compact ? 'px-2.5 py-1.5' : 'px-3 py-2';
+        return `<button type="button" data-open-picker="${pickerKey}" class="w-full flex items-center justify-between gap-2 rounded-lg border border-lineStrong ${surface} ${pad} text-left text-xs text-ink hover:bg-hover/60 focus:outline-none focus:border-inkFaint transition ${mono ? 'font-mono' : ''}">
+          <span class="truncate">${esc(currentLabel)}</span>
+          <svg class="h-3.5 w-3.5 shrink-0 text-inkMuted" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="m6 9 6 6 6-6"/></svg>
+        </button>`;
+      }
+
+      function renderCustomPickerItems(filter = '') {
+        if (!activePicker) return;
+        const q = filter.trim().toLowerCase();
+        const filtered = activePicker.options.filter((opt) =>
+          !q || opt.label.toLowerCase().includes(q) || String(opt.value).toLowerCase().includes(q)
+        );
+        const listEl = $('custom-picker-list');
+        if (!filtered.length) {
+          listEl.innerHTML = '<div class="px-3 py-6 text-center text-xs text-inkFaint">Không tìm thấy kết quả phù hợp.</div>';
+          return;
+        }
+        listEl.innerHTML = filtered.map((opt) => {
+          const selected = String(opt.value) === String(activePicker.value);
+          const iconHtml = opt.icon ? `<span class="flex h-4 w-4 shrink-0 items-center justify-center text-inkMuted">${opt.icon}</span>` : '';
+          return `<button type="button" data-picker-val="${esc(opt.value)}" class="w-full flex items-center justify-between gap-3 rounded-lg px-3 py-2.5 text-left text-xs transition ${selected ? 'bg-hover text-ink font-medium' : 'text-inkMuted hover:bg-hover/50 hover:text-ink'}">
+            <span class="flex min-w-0 items-center gap-2.5">${iconHtml}<span class="truncate ${activePicker.mono ? 'font-mono' : ''}">${esc(opt.label)}</span></span>
+            ${selected ? '<svg class="h-3.5 w-3.5 shrink-0 text-ink" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>' : ''}
+          </button>`;
+        }).join('');
+      }
+
+      function openCustomPicker(config) {
+        activePicker = config;
+        $('custom-picker-title').textContent = config.title || 'Chọn';
+        const showSearch = config.options.length > 6;
+        $('custom-picker-search-wrap').classList.toggle('hidden', !showSearch);
+        const searchInput = $('custom-picker-search');
+        searchInput.value = '';
+        renderCustomPickerItems('');
+        const ov = $('custom-picker-overlay');
+        if (pickerCloseTimer) { clearTimeout(pickerCloseTimer); pickerCloseTimer = null; }
+        ov.classList.remove('hidden');
+        ov.classList.add('flex');
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => ov.classList.add('is-open'));
+        });
+        if (showSearch && window.innerWidth >= 640) setTimeout(() => searchInput.focus(), 60);
+      }
+
+      let pickerCloseTimer = null;
+      function closeCustomPicker() {
+        activePicker = null;
+        const ov = $('custom-picker-overlay');
+        ov.classList.remove('is-open');
+        pickerCloseTimer = setTimeout(() => {
+          ov.classList.add('hidden');
+          ov.classList.remove('flex');
+          pickerCloseTimer = null;
+        }, 170);
+      }
+
+      function getPickerConfig(key) {
+        const d = settingsDraft;
+        if (!d) return null;
+        const preset = PROVIDER_PRESETS[d.presetProvider] || PROVIDER_PRESETS.openai;
+        if (key === 'theme') return {
+          title: 'Color Theme', value: d.theme, mono: false,
+          options: [
+            { value: 'neutral', label: 'Neutral Dark (mặc định)' },
+            { value: 'deepsea', label: 'DeepSea' },
+            { value: 'paper', label: 'Warm Paper (Dark)' },
+          ],
+          onSelect: (val) => { d.theme = val; applyThemePreview(val); updateSettingsDirty(true); renderSettingsBody(); }
+        };
+        if (key === 'language') return {
+          title: 'Ngôn ngữ UI', value: d.language, mono: false,
+          options: [
+            { value: 'vi', label: 'Tiếng Việt' },
+            { value: 'en', label: 'English' },
+          ],
+          onSelect: (val) => { d.language = val; updateSettingsDirty(true); renderSettingsBody(); }
+        };
+        if (key === 'presetProvider') return {
+          title: 'Nhà cung cấp LLM (28)', value: d.presetProvider, mono: false,
+          options: Object.entries(PROVIDER_PRESETS).map(([k, v]) => ({ value: k, label: v.label })),
+          onSelect: (val) => {
+            d.presetProvider = val;
+            state.model = (PROVIDER_PRESETS[val] || PROVIDER_PRESETS.openai).models[0];
+            updateSettingsDirty(true);
+            renderComposerControls();
+            renderSettingsBody();
+          }
+        };
+        if (key === 'presetModel') return {
+          title: `Model (${preset.label})`, value: state.model, mono: true,
+          options: preset.models.map((m) => ({ value: m, label: m })),
+          onSelect: (val) => {
+            state.model = val;
+            renderComposerControls();
+            renderSettingsBody();
+            toast(`Model: ${state.model}`);
+          }
+        };
+        if (key === 'titleModel') return {
+          title: 'Title Generation Model', value: d.titleModel, mono: true,
+          options: [
+            { value: 'auto', label: 'Automatic (recommended)' },
+            { value: 'gpt-4o-mini', label: 'gpt-4o-mini' },
+            { value: 'gemini-2.5-flash', label: 'gemini-2.5-flash' },
+          ],
+          onSelect: (val) => { d.titleModel = val; updateSettingsDirty(true); renderSettingsBody(); }
+        };
+        if (key === 'condenserKind') return {
+          title: 'Condenser Kind', value: d.condenserKind, mono: false,
+          options: [
+            { value: 'llm_summarizing', label: 'LLM Summarizer' },
+            { value: 'no_op', label: 'None (No-op)' },
+          ],
+          onSelect: (val) => { d.condenserKind = val; updateSettingsDirty(true); renderSettingsBody(); }
+        };
+        if (key === 'securityAnalyzer') return {
+          title: 'Security Analyzer', value: d.securityAnalyzer, mono: false,
+          options: [
+            { value: 'llm_risk', label: 'LLM Risk Analyzer (mặc định)' },
+            { value: 'strict', label: 'Strict (Fail-Closed)' },
+            { value: 'none', label: 'None' },
+          ],
+          onSelect: (val) => { d.securityAnalyzer = val; updateSettingsDirty(true); renderSettingsBody(); }
+        };
+        if (key === 'mcpTransport') return {
+          title: 'MCP Transport', value: state.newMcpTransport, mono: true,
+          options: [
+            { value: 'stdio', label: 'stdio (lệnh local npx / python)' },
+            { value: 'sse', label: 'sse (Server-Sent Events URL)' },
+            { value: 'http', label: 'http (Streamable HTTP URL)' },
+          ],
+          onSelect: (val) => { state.newMcpTransport = val; renderSettingsBody(); }
+        };
+        return null;
+      }
+
+      function renderSettingsBody() {
+        const tab = state.settingsTab;
+        const d = settingsDraft || state.settings;
+        const [title, sub] = SETTINGS_META[tab];
+        $('settings-heading').textContent = title;
+        $('settings-sub').textContent = sub;
+
+        document.querySelectorAll('.stab').forEach((b) => {
+          const active = b.getAttribute('data-stab') === tab;
+          b.className = active
+            ? 'stab flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium bg-hover text-ink text-left'
+            : 'stab flex shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-inkMuted hover:bg-hover/60 hover:text-ink text-left';
+        });
+
+        let html = '';
+        if (tab === 'app') {
+          html = `
+            <div class="grid gap-4 sm:grid-cols-2">
+              <label class="space-y-1.5">
+                <span class="font-medium text-ink">Color Theme</span>
+                ${customSelectBtn('theme', d.theme === 'deepsea' ? 'DeepSea' : d.theme === 'paper' ? 'Warm Paper (Dark)' : 'Neutral Dark (mặc định)')}
+              </label>
+              <label class="space-y-1.5">
+                <span class="font-medium text-ink">Ngôn ngữ UI</span>
+                ${customSelectBtn('language', d.language === 'en' ? 'English' : 'Tiếng Việt')}
+              </label>
+            </div>
+            <div class="flex items-center justify-between rounded-xl border border-line bg-panel p-3.5">
+              <div>
+                <div class="font-medium text-ink">Sound Notifications</div>
+                <div class="text-[11px] text-inkMuted mt-0.5">Phát âm thanh khi agent hoàn tất hoặc cần xác nhận tool.</div>
+              </div>
+              <input type="checkbox" data-sfield="sound" ${d.sound?'checked':''} class="h-4 w-4 accent-white cursor-pointer" />
+            </div>
+            <div class="space-y-2.5 border-t border-line pt-4">
+              <div class="font-medium text-ink">Git Identity (dùng khi agent commit)</div>
+              <div class="grid gap-3 sm:grid-cols-2">
+                <label class="space-y-1">
+                  <span class="text-[11px] text-inkMuted">Git Username</span>
+                  <input type="text" data-sfield="gitName" value="${esc(d.gitName)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-2 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+                <label class="space-y-1">
+                  <span class="text-[11px] text-inkMuted">Git Email</span>
+                  <input type="email" data-sfield="gitEmail" value="${esc(d.gitEmail)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-2 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+              </div>
+            </div>`;
+        } else if (tab === 'llm') {
+          const isPreset = d.providerMode !== 'custom';
+          const preset = PROVIDER_PRESETS[d.presetProvider] || PROVIDER_PRESETS.openai;
+          html = `
+            <div class="grid grid-cols-2 gap-1.5 rounded-xl border border-line bg-panel p-1">
+              <button type="button" data-pmode="preset" class="pmode-btn rounded-lg py-2 text-xs font-medium transition ${isPreset ? 'bg-hover text-ink' : 'text-inkMuted hover:text-ink'}">Chọn sẵn (Preset)</button>
+              <button type="button" data-pmode="custom" class="pmode-btn rounded-lg py-2 text-xs font-medium transition ${!isPreset ? 'bg-hover text-ink' : 'text-inkMuted hover:text-ink'}">Tùy chỉnh (Custom)</button>
+            </div>
+            ${isPreset ? `
+            <div class="space-y-4 rounded-xl border border-line bg-panel p-4">
+              <div class="grid gap-3 sm:grid-cols-2">
+                <label class="space-y-1.5">
+                  <span class="font-medium text-ink">Nhà cung cấp</span>
+                  ${customSelectBtn('presetProvider', preset.label, false, false, 'bg-elevated')}
+                </label>
+                <label class="space-y-1.5">
+                  <span class="font-medium text-ink">Model chính</span>
+                  ${customSelectBtn('presetModel', preset.models.includes(state.model) ? state.model : preset.models[0], true, false, 'bg-elevated')}
+                </label>
+              </div>
+              <label class="block space-y-1.5">
+                <span class="font-medium text-ink">API Key (${esc(preset.label)})</span>
+                <input type="password" data-sfield="presetApiKey" value="${esc(d.presetApiKey)}" placeholder="${esc(preset.keyHint)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-3 py-2 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                <p class="text-[10.5px] text-inkFaint">Base URL của ${esc(preset.label)} đã được cấu hình sẵn, bạn chỉ cần nhập API Key.</p>
+              </label>
+            </div>` : `
+            <div class="space-y-3.5 rounded-xl border border-line bg-panel p-4">
+              <div class="grid gap-3 sm:grid-cols-2">
+                <label class="space-y-1.5">
+                  <span class="font-medium text-ink">Tên hiển thị</span>
+                  <input type="text" data-sfield="customName" value="${esc(d.customName)}" placeholder="VD: Groq, Ollama, vLLM..." class="w-full rounded-lg border border-lineStrong bg-elevated px-3 py-2 text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                </label>
+                <label class="space-y-1.5">
+                  <span class="font-medium text-ink">Model ID</span>
+                  <input type="text" data-sfield="customModel" value="${esc(d.customModel)}" placeholder="VD: llama-3.3-70b-versatile" class="w-full rounded-lg border border-lineStrong bg-elevated px-3 py-2 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                </label>
+              </div>
+              <label class="block space-y-1.5">
+                <span class="font-medium text-ink">Base URL (OpenAI-compatible)</span>
+                <input type="text" data-sfield="baseUrl" value="${esc(d.baseUrl)}" placeholder="https://api.example.com/v1" class="w-full rounded-lg border border-lineStrong bg-elevated px-3 py-2 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+              </label>
+              <label class="block space-y-1.5">
+                <span class="font-medium text-ink">API Key</span>
+                <input type="password" data-sfield="apiKey" value="${esc(d.apiKey)}" placeholder="sk-..." class="w-full rounded-lg border border-lineStrong bg-elevated px-3 py-2 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+              </label>
+            </div>`}
+            <label class="block space-y-1.5 border-t border-line pt-4">
+              <span class="font-medium text-ink">Title Generation Model</span>
+              ${customSelectBtn('titleModel', d.titleModel === 'auto' ? 'Automatic (recommended)' : d.titleModel, true)}
+            </label>`;
+        } else if (tab === 'agent') {
+          html = `
+            <div class="flex items-center justify-between rounded-xl border border-line bg-panel p-3.5">
+              <div>
+                <div class="font-medium text-ink">Persistent Agent Memory</div>
+                <div class="text-[11px] text-inkMuted mt-0.5">Cho phép agent ghi nhớ và gọi lại ngữ cảnh qua các phiên làm việc.</div>
+              </div>
+              <input type="checkbox" data-sfield="persistentMemory" ${d.persistentMemory?'checked':''} class="h-4 w-4 accent-white cursor-pointer" />
+            </div>
+            <div class="rounded-xl border border-line bg-panel p-4 space-y-3">
+              <div class="flex items-center justify-between">
+                <div>
+                  <div class="font-medium text-ink">Memory Condensation (Condenser)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Tóm tắt hội thoại dài để tránh tràn context window.</div>
+                </div>
+                <input type="checkbox" data-sfield="condenserEnabled" ${d.condenserEnabled?'checked':''} class="h-4 w-4 accent-white cursor-pointer" />
+              </div>
+              ${d.condenserEnabled ? `
+              <div class="grid gap-3 pt-2 border-t border-line sm:grid-cols-3">
+                <label class="space-y-1">
+                  <span class="text-[11px] text-inkMuted">Condenser Kind</span>
+                  ${customSelectBtn('condenserKind', d.condenserKind === 'no_op' ? 'None (No-op)' : 'LLM Summarizer', false, true, 'bg-elevated')}
+                </label>
+                <label class="space-y-1">
+                  <span class="text-[11px] text-inkMuted">Max Size (events)</span>
+                  <input type="number" data-sfield="condenserMaxSize" value="${esc(d.condenserMaxSize)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+                <label class="space-y-1">
+                  <span class="text-[11px] text-inkMuted">Keep First Events</span>
+                  <input type="number" data-sfield="keepFirstEvents" value="${esc(d.keepFirstEvents)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+              </div>` : ''}
+            </div>
+            <div class="rounded-xl border border-line bg-panel p-4 space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <div class="font-medium text-ink">Subagents (DelegateTool)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Khai báo các agent con để agent chính ủy quyền tác vụ.</div>
+                </div>
+                <input type="checkbox" data-sfield="subagentsEnabled" ${d.subagentsEnabled?'checked':''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+              </div>
+              ${d.subagentsEnabled ? `
+              <div class="space-y-2 border-t border-line pt-3">
+                ${state.subagents.map((sa, i) => `
+                  <div class="flex items-start justify-between gap-2 rounded-lg border border-line bg-elevated p-2.5">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="font-mono text-xs font-semibold text-ink">@${esc(sa.name)}</span>
+                        <span class="rounded bg-panel border border-line px-1.5 py-0.5 font-mono text-[10px] text-inkMuted">${esc(sa.model)}</span>
+                      </div>
+                      <p class="mt-1 text-[11px] leading-snug text-inkMuted">${esc(sa.description)}</p>
+                    </div>
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <button type="button" data-toggle-sa="${i}" class="sa-toggle rounded-md border px-2 py-0.5 font-mono text-[10px] transition ${sa.enabled?'border-emerald-500/40 bg-emerald-500/10 text-emerald-300':'border-line text-inkFaint hover:text-ink'}">${sa.enabled?'ON':'OFF'}</button>
+                      <button type="button" data-del-sa="${i}" class="sa-del rounded p-1 text-inkFaint hover:text-rose-400" title="Xóa subagent">×</button>
+                    </div>
+                  </div>`).join('')}
+                ${state.showAddSubagent ? `
+                  <div class="space-y-2 rounded-lg border border-lineStrong bg-elevated p-3">
+                    <div class="grid gap-2 sm:grid-cols-2">
+                      <input id="new-sa-name" type="text" placeholder="Tên (vd: reviewer)" class="rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                      <input id="new-sa-model" type="text" placeholder="Model (vd: gpt-4o-mini)" class="rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                    </div>
+                    <input id="new-sa-desc" type="text" placeholder="Mô tả vai trò ngắn gọn" class="w-full rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                    <textarea id="new-sa-prompt" rows="2" placeholder="System prompt cho subagent..." class="w-full resize-none rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 text-xs text-ink placeholder-inkFaint focus:outline-none"></textarea>
+                    <div class="flex justify-end gap-2">
+                      <button type="button" id="cancel-sa-btn" class="rounded-md border border-line px-2.5 py-1 text-[11px] text-inkMuted hover:text-ink">Hủy</button>
+                      <button type="button" id="confirm-sa-btn" class="rounded-md bg-ink px-2.5 py-1 text-[11px] font-semibold text-canvas hover:bg-neutral-300">Lưu Subagent</button>
+                    </div>
+                  </div>` : `
+                  <button type="button" id="open-add-sa-btn" class="w-full rounded-lg border border-dashed border-lineStrong py-1.5 text-xs text-inkMuted hover:bg-hover hover:text-ink transition">+ Thêm Subagent</button>`}
+              </div>` : ''}
+            </div>`;
+        } else if (tab === 'verify') {
+          html = `
+            <div class="space-y-2">
+              <div class="font-medium text-ink">Confirmation Mode (Permission Policy)</div>
+              <div class="grid gap-2 sm:grid-cols-2">
+                <button type="button" data-set-policy="ask" class="set-policy-btn rounded-xl border ${state.policy==='ask'?'border-neutral-400 bg-hover':'border-line bg-panel'} p-3 text-left transition">
+                  <div class="font-medium text-ink">Safe (Ask shell)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Hỏi Allow/Deny trước khi chạy lệnh shell.</div>
+                </button>
+                <button type="button" data-set-policy="auto" class="set-policy-btn rounded-xl border ${state.policy==='auto'?'border-neutral-400 bg-hover':'border-line bg-panel'} p-3 text-left transition">
+                  <div class="font-medium text-ink">Auto-allow</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Tự động thực thi tool không dừng hỏi.</div>
+                </button>
+              </div>
+            </div>
+            <label class="block space-y-1.5">
+              <span class="font-medium text-ink">Security Analyzer</span>
+              ${customSelectBtn('securityAnalyzer', d.securityAnalyzer === 'strict' ? 'Strict (Fail-Closed)' : d.securityAnalyzer === 'none' ? 'None' : 'LLM Risk Analyzer (mặc định)')}
+            </label>
+            <div class="rounded-xl border border-line bg-panel p-4 space-y-3">
+              <div class="flex items-center justify-between">
+                <div>
+                  <div class="font-medium text-ink">TestGateVerifier (Gow)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Chỉ chốt câu trả lời cuối khi các lệnh kiểm thử exit 0.</div>
+                </div>
+                <input type="checkbox" data-sfield="criticEnabled" ${d.criticEnabled?'checked':''} class="h-4 w-4 accent-white cursor-pointer" />
+              </div>
+              <div class="grid gap-3 pt-2 border-t border-line sm:grid-cols-3">
+                <label class="space-y-1 sm:col-span-2">
+                  <span class="text-[11px] text-inkMuted">Gate commands</span>
+                  <input type="text" data-sfield="criticCommands" value="${esc(d.criticCommands)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+                <label class="space-y-1">
+                  <span class="text-[11px] text-inkMuted">Max Retries</span>
+                  <input type="number" data-sfield="maxVerificationRetries" value="${esc(d.maxVerificationRetries)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+              </div>
+            </div>`;
+        } else if (tab === 'runtime') {
+          html = `
+            <div class="grid gap-4 sm:grid-cols-2">
+              <label class="space-y-1.5">
+                <span class="font-medium text-ink">Max Iterations</span>
+                <input type="number" data-sfield="maxIterations" value="${esc(d.maxIterations)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-2 font-mono text-xs text-ink focus:outline-none" />
+              </label>
+              <label class="space-y-1.5">
+                <span class="font-medium text-ink">Default Budget / Run (USD)</span>
+                <input type="text" data-sfield="maxBudgetUsd" value="${esc(d.maxBudgetUsd)}" placeholder="để trống = không giới hạn" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-2 font-mono text-xs text-ink focus:outline-none" />
+              </label>
+            </div>
+            <div class="space-y-2 border-t border-line pt-4">
+              <span class="font-medium text-ink">Default Runtime</span>
+              <div class="grid grid-cols-3 gap-2">
+                ${['local','worktree','docker'].map((m) => `
+                  <button type="button" data-rt="${m}" class="rt-btn rounded-lg border px-3 py-2 text-xs font-medium capitalize transition ${d.runtimeMode===m?'border-neutral-400 bg-hover text-ink':'border-line bg-panel text-inkMuted hover:text-ink'}">${m}</button>
+                `).join('')}
+              </div>
+              ${d.runtimeMode==='worktree' ? `
+                <div class="grid gap-3 pt-2 sm:grid-cols-2">
+                  <label class="space-y-1"><span class="text-[11px] text-inkMuted">Create worktree from</span><input type="text" data-sfield="worktreeBase" value="${esc(d.worktreeBase)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
+                  <label class="space-y-1"><span class="text-[11px] text-inkMuted">Branch prefix</span><input type="text" data-sfield="worktreePrefix" value="${esc(d.worktreePrefix)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
+                </div>` : ''}
+              ${d.runtimeMode==='docker' ? `
+                <div class="grid gap-3 pt-2 sm:grid-cols-2">
+                  <label class="space-y-1"><span class="text-[11px] text-inkMuted">CPU limit</span><input type="text" data-sfield="dockerCpu" value="${esc(d.dockerCpu)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
+                  <label class="space-y-1"><span class="text-[11px] text-inkMuted">Memory limit</span><input type="text" data-sfield="dockerMem" value="${esc(d.dockerMem)}" class="w-full rounded-lg border border-lineStrong bg-panel px-3 py-1.5 font-mono text-xs text-ink" /></label>
+                </div>` : ''}
+            </div>`;
+        } else if (tab === 'integrations') {
+          const intIcons = {
+            github: '<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M9 19c-4.3 1.4-4.3-2.5-6-3m12 5v-3.5c0-1 .1-1.4-.5-2 2.8-.3 5.5-1.4 5.5-6a4.6 4.6 0 0 0-1.3-3.2 4.2 4.2 0 0 0-.1-3.2s-1.1-.3-3.5 1.3a12.3 12.3 0 0 0-6.2 0C6.5 2.8 5.4 3.1 5.4 3.1a4.2 4.2 0 0 0-.1 3.2A4.6 4.6 0 0 0 4 9.5c0 4.6 2.7 5.7 5.5 6-.6.6-.6 1.2-.5 2V21"/></svg>',
+            gitlab: '<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="m22 13.3-10 7.7-10-7.7 3-9.3 3.2 6h7.6L19 4z"/></svg>',
+            telegram: '<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/></svg>',
+            slack: '<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M6 12h12"/><path d="M12 6v12"/><rect x="4" y="4" width="16" height="16" rx="4"/></svg>',
+            discord: '<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>',
+            linear: '<svg class="h-4 w-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m5.5 14.5 9-9"/><path d="m8.5 18 9.5-9.5"/></svg>',
+          };
+          html = `
+            <div class="space-y-2.5">
+              ${state.integrations.map((it) => {
+                const isEditing = state.editingIntegration === it.id;
+                return `
+                  <div class="rounded-xl border ${it.connected ? 'border-emerald-500/30' : 'border-line'} bg-panel p-3.5 space-y-2.5">
+                    <div class="flex items-start justify-between gap-3">
+                      <div class="flex items-start gap-3 min-w-0">
+                        <span class="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-elevated text-inkMuted">${intIcons[it.id] || ''}</span>
+                        <div class="min-w-0">
+                          <div class="flex flex-wrap items-center gap-2">
+                            <span class="text-xs font-semibold text-ink">${esc(it.name)}</span>
+                            ${it.connected
+                              ? '<span class="inline-flex items-center gap-1 rounded-full bg-emerald-500/10 border border-emerald-500/30 px-2 py-0.5 font-mono text-[10px] text-emerald-300"><span class="h-1.5 w-1.5 rounded-full bg-emerald-400"></span>Đã liên kết</span>'
+                              : '<span class="rounded-full border border-line px-2 py-0.5 font-mono text-[10px] text-inkFaint">Chưa kết nối</span>'}
+                          </div>
+                          <p class="mt-0.5 text-[11px] text-inkMuted leading-snug">${esc(it.desc)}</p>
+                          ${it.connected && it.detail ? `<div class="mt-1 font-mono text-[10px] text-inkFaint truncate">${esc(it.detail)}</div>` : ''}
+                        </div>
+                      </div>
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        ${it.connected
+                          ? `<button type="button" data-disc-int="${it.id}" class="int-disc-btn whitespace-nowrap rounded-lg border border-line px-2.5 py-1 text-[11px] text-inkMuted hover:border-rose-500/40 hover:text-rose-300 transition">Ngắt</button>`
+                          : `<button type="button" data-edit-int="${it.id}" class="int-edit-btn whitespace-nowrap rounded-lg border border-lineStrong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-hover transition">${isEditing ? 'Đóng' : 'Liên kết'}</button>`}
+                      </div>
+                    </div>
+                    ${isEditing ? `
+                      <div class="flex flex-col gap-2 border-t border-line pt-2.5 sm:flex-row">
+                        <input id="int-token-${it.id}" type="password" placeholder="${esc(it.placeholder)}" class="flex-1 rounded-lg border border-lineStrong bg-elevated px-3 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                        <button type="button" data-save-int="${it.id}" class="int-save-btn whitespace-nowrap rounded-lg bg-ink px-3 py-1.5 text-xs font-semibold text-canvas hover:bg-neutral-300 transition">Lưu &amp; Kết nối</button>
+                      </div>` : ''}
+                  </div>`;
+              }).join('')}
+            </div>`;
+        } else {
+          html = `
+            <div class="space-y-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <span class="font-medium text-ink">MCP Servers (Fail-Closed)</span>
+                  <div class="text-[10.5px] text-inkFaint">deny-by-default · stdio / sse / http</div>
+                </div>
+                <button type="button" id="open-add-mcp-btn" class="whitespace-nowrap rounded-lg border border-lineStrong bg-panel px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-hover transition">+ Thêm MCP</button>
+              </div>
+              ${state.showAddMcp ? `
+                <div class="space-y-2.5 rounded-xl border border-lineStrong bg-panel p-3.5">
+                  <div class="grid gap-2 sm:grid-cols-2">
+                    <input id="new-mcp-name" type="text" placeholder="Tên server (vd: notion-mcp)" class="rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                    ${customSelectBtn('mcpTransport', state.newMcpTransport, true, true, 'bg-elevated')}
+                  </div>
+                  <input id="new-mcp-endpoint" type="text" placeholder="${state.newMcpTransport === 'stdio' ? 'Lệnh chạy (vd: npx @modelcontextprotocol/server-memory)' : 'Endpoint URL (vd: https://mcp.example.com/sse)'}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                  <input id="new-mcp-scope" type="text" placeholder="Scope quyền (vd: read_only, search)" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                  <div class="flex justify-end gap-2">
+                    <button type="button" id="cancel-mcp-btn" class="rounded-lg border border-line px-2.5 py-1 text-[11px] text-inkMuted hover:text-ink">Hủy</button>
+                    <button type="button" id="confirm-mcp-btn" class="rounded-lg bg-ink px-3 py-1 text-[11px] font-semibold text-canvas hover:bg-neutral-300">Lưu Server</button>
+                  </div>
+                </div>` : ''}
+              <div class="space-y-1.5">
+                ${state.mcpServers.map((m, i) => `
+                  <div class="flex items-start justify-between gap-2 rounded-xl border border-line bg-panel px-3 py-2.5">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <span class="font-mono text-xs font-semibold text-ink">${esc(m.name)}</span>
+                        <span class="rounded border border-line bg-elevated px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-inkMuted">${esc(m.transport || 'stdio')}</span>
+                      </div>
+                      ${m.endpoint ? `<div class="mt-0.5 truncate font-mono text-[10px] text-inkFaint">${esc(m.endpoint)}</div>` : ''}
+                      <div class="mt-0.5 text-[10.5px] text-inkFaint">scope: ${esc(m.scope)}</div>
+                    </div>
+                    <div class="flex shrink-0 items-center gap-1.5">
+                      <button type="button" data-toggle-mcp="${i}" class="mcp-toggle rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition ${m.enabled?'border-emerald-500/40 bg-emerald-500/10 text-emerald-300':'border-line text-inkFaint hover:text-ink'}">${m.enabled?'ON':'OFF'}</button>
+                      <button type="button" data-del-mcp="${i}" class="mcp-del rounded p-1 text-inkFaint hover:text-rose-400" title="Xóa MCP server">×</button>
+                    </div>
+                  </div>`).join('')}
+              </div>
+            </div>
+            <div class="space-y-2 border-t border-line pt-4">
+              <div class="flex items-center justify-between">
+                <span class="font-medium text-ink">Secrets Vault (env vars)</span>
+                <button type="button" id="add-secret-btn" class="rounded border border-line bg-panel px-2 py-0.5 text-[11px] text-inkMuted hover:text-ink">+ Thêm</button>
+              </div>
+              <div class="space-y-1.5">
+                ${state.secrets.map((sec, i) => `
+                  <div class="flex items-center justify-between rounded-lg border border-line bg-panel px-3 py-2 font-mono text-[11px]">
+                    <span class="text-neutral-200">${esc(sec.name)}</span>
+                    <div class="flex items-center gap-2">
+                      <span class="text-inkFaint">${esc(sec.value)}</span>
+                      <button type="button" data-del-secret="${i}" class="del-secret-btn text-inkFaint hover:text-rose-400">×</button>
+                    </div>
+                  </div>`).join('')}
+              </div>
+            </div>`;
+        }
+
+        $('settings-body').innerHTML = html;
+        if (window.lucide) window.lucide.createIcons();
+      }
+
+      let settingsCloseTimer = null;
+      function openSettings(open, tab = null) {
+        const m = $('settings-modal');
+        if (settingsCloseTimer) { clearTimeout(settingsCloseTimer); settingsCloseTimer = null; }
+        if (open) {
+          if (tab) state.settingsTab = tab;
+          settingsDraft = { ...state.settings };
+          updateSettingsDirty(false);
+          renderSettingsBody();
+          m.classList.remove('hidden');
+          m.classList.add('flex');
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => m.classList.add('is-open'));
+          });
+        } else {
+          m.classList.remove('is-open');
+          settingsCloseTimer = setTimeout(() => {
+            m.classList.add('hidden');
+            m.classList.remove('flex');
+            settingsCloseTimer = null;
+          }, 180);
+        }
+      }
+
+      // -------------------- Event Listeners --------------------
+      function closeMenus() {
+        $('slash-menu').classList.add('hidden');
+        $('mention-menu').classList.add('hidden');
+      }
+
+      const renderMentionList = () => {
+        const filesList = state.workspaceFiles.length ? state.workspaceFiles : WORKSPACE_FILES;
+        $('mention-list').innerHTML = filesList.slice(0, 100).map(
+          (f) => `<button type="button" data-mention="${esc(f.path)}" class="mention-item flex w-full items-center gap-2 px-3 py-1.5 text-left font-mono text-[11.5px] text-inkMuted hover:bg-hover hover:text-ink transition">
+            <i data-lucide="file-code" class="h-3 w-3 shrink-0 text-inkFaint"></i>
+            <span class="truncate">${esc(f.path)}</span>
+          </button>`
+        ).join('');
+        if (window.lucide) window.lucide.createIcons();
+      };
+
+      const input = $('chat-input');
+      const submit = () => {
+        const text = input.value.trim();
+        if (!text || state.running) return;
+        closeMenus();
+        input.value = '';
+        input.style.height = 'auto';
+        if (text === '/compact') return runFlow(text, 'compact');
+        if (text === '/fix') return runFlow('Sửa bug cancellation trong retry_policy.py', 'fix');
+        if (text === '/delegate') return runFlow('Phân tích slice 2 ADR-0010 bằng subagent', 'delegate');
+        if (text === '/audit') return runFlow('Audit bảo mật MCP và tenant isolation', 'audit');
+        runFlow(text);
+      };
+
+      $('send-btn').addEventListener('click', submit);
+      $('stop-btn').addEventListener('click', cancelRun);
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          submit();
+        } else if (e.key === 'Escape') {
+          closeMenus();
+        }
+      });
+      input.addEventListener('input', () => {
+        input.style.height = 'auto';
+        input.style.height = Math.min(input.scrollHeight, 160) + 'px';
+        if (input.value === '/') {
+          closeMenus();
+          $('slash-menu').classList.remove('hidden');
+        } else if (input.value.endsWith('@')) {
+          closeMenus();
+          renderMentionList();
+          $('mention-menu').classList.remove('hidden');
+        } else {
+          closeMenus();
+        }
+      });
+
+      $('slash-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const open = $('slash-menu').classList.contains('hidden');
+        closeMenus();
+        if (open) $('slash-menu').classList.remove('hidden');
+      });
+      $('mention-btn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        const open = $('mention-menu').classList.contains('hidden');
+        closeMenus();
+        if (open) { renderMentionList(); $('mention-menu').classList.remove('hidden'); }
+      });
+      document.addEventListener('click', (e) => {
+        if (!e.target.closest('#slash-menu') && !e.target.closest('#slash-btn') && !e.target.closest('#mention-menu') && !e.target.closest('#mention-btn')) {
+          closeMenus();
+        }
+      });
+
+      document.querySelectorAll('.slash-item').forEach((b) => {
+        b.addEventListener('click', () => {
+          closeMenus();
+          const cmd = b.getAttribute('data-cmd');
+          const prompts = {
+            fix: 'Sửa bug cancellation trong retry_policy.py và chạy TestGateVerifier',
+            delegate: 'Ủy quyền @researcher và @coder để lên kế hoạch slice 2 ADR-0010',
+            audit: 'Audit bảo mật MCP và tenant isolation trong Gow',
+            compact: '/compact',
+          };
+          runFlow(prompts[cmd], cmd);
+        });
+      });
+
+      $('mention-list').addEventListener('click', (e) => {
+        const btn = e.target.closest('.mention-item');
+        if (!btn) return;
+        attachFile(btn.getAttribute('data-mention'));
+        if (input.value.endsWith('@')) input.value = input.value.slice(0, -1);
+        closeMenus();
+        input.focus();
+      });
+
+      $('attached-files-bar').addEventListener('click', (e) => {
+        const b = e.target.closest('.unattach-btn');
+        if (!b) return;
+        const p = b.getAttribute('data-unattach');
+        state.attachedFiles = state.attachedFiles.filter((x) => x !== p);
+        renderAttachedBar();
+      });
+
+      $('timeline').addEventListener('click', (e) => {
+        const emptyChip = e.target.closest('.empty-chip');
+        if (emptyChip) {
+          const cmd = emptyChip.getAttribute('data-cmd');
+          runFlow(`/${cmd}`, cmd);
+          return;
+        }
+        const tgl = e.target.closest('[data-toggle]');
+        if (tgl) {
+          const id = tgl.getAttribute('data-toggle');
+          const it = cur().items.find((x) => x.id === id);
+          if (it) { it.open = !it.open; renderTimeline(); if (window.lucide) window.lucide.createIcons({ root: $('timeline') }); }
+          return;
+        }
+        const ap = e.target.closest('.approve-btn');
+        if (ap && state.pendingApproval && state.pendingApproval.id === ap.getAttribute('data-approve')) {
+          state.pendingApproval.resolve('approved'); return;
+        }
+        const dn = e.target.closest('.deny-btn');
+        if (dn && state.pendingApproval && state.pendingApproval.id === dn.getAttribute('data-deny')) {
+          state.pendingApproval.resolve('denied'); return;
+        }
+        const cp = e.target.closest('.copy-code-btn');
+        if (cp) copyText(decodeURIComponent(cp.getAttribute('data-copy-code')), 'Đã copy code');
+      });
+
+      // Terminal command runner (live TerminalTool via /api/terminal with offline fallback)
+      $('term-input').addEventListener('keydown', async (e) => {
+        if (e.key !== 'Enter') return;
+        const cmd = e.target.value.trim();
+        if (!cmd) return;
+        e.target.value = '';
+        if (cmd === 'clear') { state.terminal = []; renderWorkspacePanel(); return; }
+
+        if (state.backendConnected) {
+          const entry = { cmd, out: 'Đang chạy...' };
+          state.terminal.push(entry);
+          renderWorkspacePanel();
+          try {
+            const res = await runTerminal(cmd);
+            const body = (res.output || '').trim();
+            entry.out = body || `(exit ${res.exitCode})`;
+            if (res.exitCode !== 0 && !entry.out.includes(`exit`)) {
+              entry.out += `\n[exit ${res.exitCode}]`;
+            }
+            renderWorkspacePanel();
+            refreshDiffsFromBackend();
+          } catch (err) {
+            entry.out = `Lỗi terminal: ${err.message}`;
+            renderWorkspacePanel();
+          }
+          return;
+        }
+
+        let out = `sh: simulated output for "${cmd}"`;
+        if (cmd.startsWith('pytest')) out = '28 passed in 0.41s';
+        else if (cmd.startsWith('ruff')) out = 'All checks passed!';
+        else if (cmd.startsWith('git status')) out = cur().diffs.length ? cur().diffs.map((d) => `M  ${d.file}`).join('\n') : 'nothing to commit, working tree clean';
+        else if (cmd === 'ls') out = WORKSPACE_FILES.map((f) => f.path).join('\n');
+        state.terminal.push({ cmd, out });
+        renderWorkspacePanel();
+      });
+
+      // Workspace panel tabs & file browser
+      document.querySelectorAll('.ptab').forEach((b) => {
+        b.addEventListener('click', () => {
+          const tab = b.getAttribute('data-ptab');
+          switchPanelTab(tab);
+          if (tab === 'changes') refreshDiffsFromBackend();
+          if (tab === 'files' && state.selectedFile) loadWorkspaceFile(state.selectedFile);
+        });
+      });
+      $('file-tree').addEventListener('click', (e) => {
+        const b = e.target.closest('.file-row');
+        if (!b) return;
+        state.selectedFile = b.getAttribute('data-open-file');
+        renderWorkspacePanel();
+        loadWorkspaceFile(state.selectedFile);
+      });
+      $('file-preview').addEventListener('click', (e) => {
+        const b = e.target.closest('.attach-from-preview');
+        if (b) attachFile(b.getAttribute('data-attach-file'));
+      });
+
+      // Left rail controls
+      $('project-select').addEventListener('change', (e) => {
+        state.project = e.target.value;
+        renderAll();
+        toast(`Workspace: ${state.project}`);
+      });
+      $('session-search').addEventListener('input', (e) => {
+        state.search = e.target.value;
+        renderRail();
+        if (window.lucide) window.lucide.createIcons();
+      });
+      $('new-session-btn').addEventListener('click', async () => {
+        if (state.running) cancelRun();
+        if (state.backendConnected) {
+          try {
+            const created = await createSession('Phiên mới');
+            state.sessions.unshift(created);
+            state.activeSessionId = created.id;
+            renderAll();
+            input.focus();
+            return;
+          } catch (err) {
+            toast(`Lỗi tạo phiên: ${err.message}`);
+          }
+        }
+        const id = uid('s');
+        state.sessions.unshift({
+          id,
+          title: 'Phiên mới',
+          updatedAt: 'vừa tạo',
+          tokens: 0,
+          cost: 0,
+          iterations: 0,
+          maxIterations: 20,
+          gateStatus: 'IDLE',
+          plan: [],
+          diffs: [],
+          events: [],
+          items: [],
+        });
+        state.activeSessionId = id;
+        renderAll();
+        input.focus();
+      });
+      $('session-list').addEventListener('click', (e) => {
+        const del = e.target.closest('.del-sid-btn');
+        if (del) {
+          e.stopPropagation();
+          const delId = del.getAttribute('data-del-sid');
+          if (state.sessions.length <= 1) return;
+          if (delId === state.activeSessionId && state.running) cancelRun();
+          if (state.backendConnected) deleteSession(delId).catch(() => {});
+          state.sessions = state.sessions.filter((s) => s.id !== delId);
+          if (state.activeSessionId === delId) state.activeSessionId = state.sessions[0].id;
+          renderAll(); return;
+        }
+        const row = e.target.closest('.session-row');
+        if (row) {
+          const sid = row.getAttribute('data-sid');
+          if (sid !== state.activeSessionId) { if (state.running) cancelRun(); state.activeSessionId = sid; }
+          if (window.innerWidth < 768) { $('left-rail').classList.add('-translate-x-full'); $('backdrop').classList.add('hidden'); }
+          renderAll();
+        }
+      });
+
+      // Imported from ./data/prompts.js
+
+      $('attach-btn').addEventListener('click', () => {
+        openCustomPicker({
+          title: 'Đính kèm vào cuộc trò chuyện',
+          value: '',
+          mono: false,
+          options: [
+            {
+              value: 'upload_file',
+              label: 'Tải file bất kỳ từ máy',
+              icon: '<svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 18v-6"/><path d="m9 15 3-3 3 3"/></svg>'
+            },
+            {
+              value: 'upload_img',
+              label: 'Tải ảnh từ thư viện',
+              icon: '<svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg>'
+            },
+            {
+              value: 'repo',
+              label: 'Gắn file từ repo',
+              icon: '<svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-4 8"/></svg>'
+            },
+            {
+              value: 'prompt',
+              label: 'Đính kèm Prompt mẫu',
+              icon: '<svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" viewBox="0 0 24 24"><path d="M4 6h16"/><path d="M4 12h10"/><path d="M4 18h12"/><path d="m18 14 2 2-2 2"/></svg>'
+            },
+          ],
+          onSelect: (val) => {
+            if (val === 'upload_file') {
+              $('attach-file-input').click();
+            } else if (val === 'upload_img') {
+              $('attach-img-input').click();
+            } else if (val === 'repo') {
+              $('mention-btn').click();
+            } else if (val === 'prompt') {
+              setTimeout(() => {
+                openCustomPicker({
+                  title: 'Chọn Prompt mẫu',
+                  value: '',
+                  mono: false,
+                  options: PROMPT_TEMPLATES.map((p) => ({ value: p.value, label: p.label })),
+                  onSelect: (pid) => {
+                    const tpl = PROMPT_TEMPLATES.find((p) => p.value === pid);
+                    if (!tpl) return;
+                    const inp = $('chat-input');
+                    const curVal = inp.value.trim();
+                    inp.value = curVal ? `${curVal}\n\n${tpl.text}` : tpl.text;
+                    inp.dispatchEvent(new Event('input'));
+                    inp.focus();
+                    toast(`Đã chèn: ${tpl.label}`);
+                  }
+                });
+              }, 190);
+            }
+          }
+        });
+      });
+
+      function handleLocalAttach(e, label) {
+        const files = Array.from(e.target.files || []);
+        if (!files.length) return;
+        files.forEach((file) => {
+          const kb = Math.max(1, Math.round(file.size / 1024));
+          const tag = `${file.name} (${kb}KB)`;
+          if (!state.attachedFiles.includes(tag)) state.attachedFiles.push(tag);
+        });
+        renderAttachedBar();
+        toast(`Đã đính kèm ${files.length} ${label}`);
+        e.target.value = '';
+      }
+      $('attach-file-input').addEventListener('change', (e) => handleLocalAttach(e, 'file'));
+      $('attach-img-input').addEventListener('change', (e) => handleLocalAttach(e, 'ảnh'));
+
+      // Composer selectors (custom dark picker — matches Settings aesthetic)
+      $('mode-btn').addEventListener('click', () => {
+        openCustomPicker({
+          title: 'Chế độ Agent',
+          value: state.mode,
+          mono: false,
+          options: [
+            { value: 'build', label: 'Build — Sửa code & chạy lệnh' },
+            { value: 'plan', label: 'Plan — Lập kế hoạch trước' },
+            { value: 'review', label: 'Review — Chỉ đọc & đánh giá' },
+          ],
+          onSelect: (val) => { state.mode = val; renderComposerControls(); toast(`Mode: ${val}`); }
+        });
+      });
+      $('model-btn').addEventListener('click', () => {
+        const preset = PROVIDER_PRESETS[state.settings.presetProvider] || PROVIDER_PRESETS.openai;
+        const pool = [...new Set([state.model, ...preset.models, 'gpt-4o', 'gemini-2.5-pro', 'claude-3.7-sonnet', 'deepseek-chat'])];
+        openCustomPicker({
+          title: 'Chọn Model nhanh',
+          value: state.model,
+          mono: true,
+          options: pool.map((m) => ({ value: m, label: m })),
+          onSelect: (val) => { state.model = val; renderComposerControls(); toast(`Model: ${val}`); }
+        });
+      });
+      $('policy-btn').addEventListener('click', () => {
+        state.policy = state.policy === 'ask' ? 'auto' : 'ask';
+        renderComposerControls();
+        toast(state.policy === 'ask' ? 'Safe: Ask shell' : 'Auto-allow tools');
+      });
+
+      // Header & responsive drawers
+      $('toggle-left-btn').addEventListener('click', () => {
+        const rail = $('left-rail');
+        if (window.innerWidth >= 768) {
+          state.leftCollapsed = !state.leftCollapsed;
+          rail.classList.toggle('md:hidden', state.leftCollapsed);
+        } else {
+          rail.classList.toggle('-translate-x-full');
+          $('backdrop').classList.toggle('hidden', rail.classList.contains('-translate-x-full'));
+        }
+      });
+      $('toggle-workspace-btn').addEventListener('click', () => {
+        const wp = $('workspace-panel');
+        if (window.innerWidth >= 1024) {
+          wp.classList.toggle('lg:hidden');
+        } else {
+          state.panelOpenMobile = !state.panelOpenMobile;
+          wp.classList.toggle('translate-x-full', !state.panelOpenMobile);
+          $('backdrop').classList.toggle('hidden', !state.panelOpenMobile);
+        }
+      });
+      $('close-workspace-btn').addEventListener('click', () => {
+        state.panelOpenMobile = false;
+        $('workspace-panel').classList.add('translate-x-full');
+        $('backdrop').classList.add('hidden');
+      });
+      $('backdrop').addEventListener('click', () => {
+        state.panelOpenMobile = false;
+        $('workspace-panel').classList.add('translate-x-full');
+        if (window.innerWidth < 768) $('left-rail').classList.add('-translate-x-full');
+        $('backdrop').classList.add('hidden');
+      });
+      $('top-gate-btn').addEventListener('click', () => switchPanelTab('terminal'));
+      $('plan-strip').classList.add('cursor-pointer');
+      $('plan-strip').addEventListener('click', () => {
+        switchPanelTab('tasks');
+        if (window.innerWidth < 1024) {
+          state.panelOpenMobile = true;
+          $('workspace-panel').classList.remove('translate-x-full');
+          $('backdrop').classList.remove('hidden');
+        }
+      });
+
+      function addNewTaskFromInput() {
+        const inp = $('new-task-input');
+        const label = (inp.value || '').trim();
+        if (!label) return;
+        const s = cur();
+        if (!Array.isArray(s.plan)) s.plan = [];
+        s.plan.push({ label, status: 'todo' });
+        inp.value = '';
+        renderPlanStrip();
+        renderTasksPane();
+        syncSessionPlan(s);
+        toast('Đã thêm task');
+      }
+      $('add-task-btn').addEventListener('click', addNewTaskFromInput);
+      $('new-task-input').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); addNewTaskFromInput(); }
+      });
+      $('tasks-list').addEventListener('click', (e) => {
+        const s = cur();
+        if (!Array.isArray(s.plan)) s.plan = [];
+        const cyc = e.target.closest('.task-cycle');
+        if (cyc) {
+          const t = s.plan[Number(cyc.getAttribute('data-cycle-task'))];
+          if (t) {
+            t.status = t.status === 'todo' ? 'active' : t.status === 'active' ? 'done' : 'todo';
+            renderPlanStrip();
+            renderTasksPane();
+            syncSessionPlan(s);
+          }
+          return;
+        }
+        const del = e.target.closest('.task-del');
+        if (del) {
+          s.plan.splice(Number(del.getAttribute('data-del-task')), 1);
+          renderPlanStrip();
+          renderTasksPane();
+          syncSessionPlan(s);
+          return;
+        }
+        const run = e.target.closest('.task-run');
+        if (run) {
+          const t = s.plan[Number(run.getAttribute('data-run-task'))];
+          if (t) {
+            t.status = 'active';
+            renderPlanStrip();
+            renderTasksPane();
+            syncSessionPlan(s);
+            const inp = $('chat-input');
+            inp.value = `Thực hiện task: ${t.label}`;
+            inp.dispatchEvent(new Event('input'));
+            inp.focus();
+            if (window.innerWidth < 1024) {
+              state.panelOpenMobile = false;
+              $('workspace-panel').classList.add('translate-x-full');
+              $('backdrop').classList.add('hidden');
+            }
+          }
+        }
+      });
+
+      // Copy / Export / Events
+      $('copy-sse-btn').addEventListener('click', () => copyText(JSON.stringify(cur().events, null, 2), 'Đã copy SSE JSON'));
+      $('clear-sse-btn').addEventListener('click', () => { cur().events = []; renderWorkspacePanel(); toast('Đã xóa log'); });
+      $('copy-api-btn').addEventListener('click', () => copyText($('api-code').textContent, 'Đã copy FastAPI code'));
+      $('export-session-btn').addEventListener('click', () => {
+        const s = cur();
+        const md = `# ${s.title}\n\n` + s.items.map((i) => (i.text ? `### ${i.kind}\n${i.text}` : `- [${i.kind}] ${i.verb || i.name || i.tool || ''}`)).join('\n\n');
+        copyText(md, 'Đã copy phiên chat (Markdown)');
+      });
+
+      // Modals & Cmd+K
+      $('cmdk-btn').addEventListener('click', () => openCmdk(true));
+      $('cmdk-input').addEventListener('input', (e) => renderCmdk(e.target.value));
+      $('cmdk-list').addEventListener('click', (e) => {
+        const b = e.target.closest('.cmdk-row');
+        if (!b) return;
+        const idx = Number(b.getAttribute('data-cmdk-idx'));
+        openCmdk(false);
+        if (COMMANDS[idx]) COMMANDS[idx].action();
+      });
+      $('cmdk-modal').addEventListener('click', (e) => { if (e.target.id === 'cmdk-modal') openCmdk(false); });
+
+      $('open-settings-btn').addEventListener('click', () => openSettings(true));
+      $('close-settings-btn').addEventListener('click', () => openSettings(false));
+      $('settings-modal').addEventListener('click', (e) => { if (e.target.id === 'settings-modal') openSettings(false); });
+      document.querySelectorAll('.stab').forEach((b) => {
+        b.addEventListener('click', () => {
+          state.settingsTab = b.getAttribute('data-stab');
+          renderSettingsBody();
+        });
+      });
+      $('settings-body').addEventListener('input', (e) => {
+        const f = e.target.getAttribute('data-sfield');
+        if (!f || !settingsDraft) return;
+        settingsDraft[f] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+        if (f === 'theme') applyThemePreview(settingsDraft[f]);
+        updateSettingsDirty(true);
+      });
+      $('settings-body').addEventListener('change', (e) => {
+        if (e.target.getAttribute('data-sfield-model')) {
+          state.model = e.target.value;
+          renderComposerControls();
+          toast(`Model: ${state.model}`);
+          return;
+        }
+        const f = e.target.getAttribute('data-sfield');
+        if (!f || !settingsDraft) return;
+        settingsDraft[f] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+        if (f === 'theme') applyThemePreview(settingsDraft[f]);
+        updateSettingsDirty(true);
+        if (f === 'presetProvider') {
+          const firstModel = (PROVIDER_PRESETS[settingsDraft.presetProvider] || PROVIDER_PRESETS.openai).models[0];
+          state.model = firstModel;
+          renderComposerControls();
+          renderSettingsBody();
+          return;
+        }
+        if (f === 'condenserEnabled' || f === 'subagentsEnabled') renderSettingsBody();
+      });
+      $('custom-picker-close').addEventListener('click', closeCustomPicker);
+      $('custom-picker-overlay').addEventListener('click', (e) => {
+        if (e.target === $('custom-picker-overlay')) closeCustomPicker();
+      });
+      $('custom-picker-search').addEventListener('input', (e) => {
+        renderCustomPickerItems(e.target.value);
+      });
+      $('custom-picker-list').addEventListener('click', (e) => {
+        const item = e.target.closest('[data-picker-val]');
+        if (!item || !activePicker) return;
+        const val = item.getAttribute('data-picker-val');
+        const cb = activePicker.onSelect;
+        closeCustomPicker();
+        if (cb) cb(val);
+      });
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && activePicker) closeCustomPicker();
+      });
+
+      $('settings-body').addEventListener('click', (e) => {
+        const pickBtn = e.target.closest('[data-open-picker]');
+        if (pickBtn) {
+          const cfg = getPickerConfig(pickBtn.getAttribute('data-open-picker'));
+          if (cfg) openCustomPicker(cfg);
+          return;
+        }
+        const pmBtn = e.target.closest('.pmode-btn');
+        if (pmBtn && settingsDraft) {
+          settingsDraft.providerMode = pmBtn.getAttribute('data-pmode');
+          updateSettingsDirty(true);
+          renderSettingsBody();
+          return;
+        }
+        const saToggle = e.target.closest('.sa-toggle');
+        if (saToggle) {
+          const i = Number(saToggle.getAttribute('data-toggle-sa'));
+          state.subagents[i].enabled = !state.subagents[i].enabled;
+          renderSettingsBody();
+          return;
+        }
+        const saDel = e.target.closest('.sa-del');
+        if (saDel) {
+          state.subagents.splice(Number(saDel.getAttribute('data-del-sa')), 1);
+          renderSettingsBody();
+          return;
+        }
+        if (e.target.closest('#open-add-sa-btn')) {
+          state.showAddSubagent = true;
+          renderSettingsBody();
+          return;
+        }
+        if (e.target.closest('#cancel-sa-btn')) {
+          state.showAddSubagent = false;
+          renderSettingsBody();
+          return;
+        }
+        if (e.target.closest('#confirm-sa-btn')) {
+          const name = ($('new-sa-name').value || '').trim().replace(/^@/, '');
+          const model = ($('new-sa-model').value || '').trim() || state.model;
+          const desc = ($('new-sa-desc').value || '').trim() || 'Subagent chuyên biệt.';
+          const prompt = ($('new-sa-prompt').value || '').trim();
+          if (!name) { toast('Nhập tên subagent nhé'); return; }
+          state.subagents.push({ name, model, description: desc, prompt, enabled: true });
+          state.showAddSubagent = false;
+          renderSettingsBody();
+          toast(`Đã thêm @${name}`);
+          return;
+        }
+        const pBtn = e.target.closest('.set-policy-btn');
+        if (pBtn) {
+          state.policy = pBtn.getAttribute('data-set-policy');
+          renderComposerControls();
+          renderSettingsBody();
+          toast(state.policy === 'ask' ? 'Safe: Ask shell' : 'Auto-allow tools');
+          return;
+        }
+        const rtBtn = e.target.closest('.rt-btn');
+        if (rtBtn && settingsDraft) {
+          settingsDraft.runtimeMode = rtBtn.getAttribute('data-rt');
+          updateSettingsDirty(true);
+          renderSettingsBody();
+          return;
+        }
+        const intEdit = e.target.closest('.int-edit-btn');
+        if (intEdit) {
+          const id = intEdit.getAttribute('data-edit-int');
+          state.editingIntegration = state.editingIntegration === id ? null : id;
+          renderSettingsBody();
+          return;
+        }
+        const intSave = e.target.closest('.int-save-btn');
+        if (intSave) {
+          const id = intSave.getAttribute('data-save-int');
+          const it = state.integrations.find((x) => x.id === id);
+          const tok = ($(`int-token-${id}`)?.value || '').trim();
+          if (it) {
+            it.connected = true;
+            it.detail = tok ? `Token: ${tok.slice(0, 6)}••••` : 'Đã xác thực (mock local)';
+            state.editingIntegration = null;
+            renderSettingsBody();
+            toast(`Đã liên kết ${it.name}`);
+          }
+          return;
+        }
+        const intDisc = e.target.closest('.int-disc-btn');
+        if (intDisc) {
+          const id = intDisc.getAttribute('data-disc-int');
+          const it = state.integrations.find((x) => x.id === id);
+          if (it) {
+            it.connected = false;
+            it.detail = '';
+            renderSettingsBody();
+            toast(`Đã ngắt kết nối ${it.name}`);
+          }
+          return;
+        }
+        if (e.target.closest('#open-add-mcp-btn')) {
+          state.showAddMcp = true;
+          renderSettingsBody();
+          return;
+        }
+        if (e.target.closest('#cancel-mcp-btn')) {
+          state.showAddMcp = false;
+          renderSettingsBody();
+          return;
+        }
+        if (e.target.closest('#confirm-mcp-btn')) {
+          const name = ($('new-mcp-name')?.value || '').trim();
+          const endpoint = ($('new-mcp-endpoint')?.value || '').trim();
+          const scope = ($('new-mcp-scope')?.value || '').trim() || 'read_only';
+          if (!name) { toast('Nhập tên MCP server trước nha'); return; }
+          state.mcpServers.push({ name, transport: state.newMcpTransport, endpoint: endpoint || '(chưa nhập lệnh/URL)', scope, enabled: true });
+          state.showAddMcp = false;
+          renderSettingsBody();
+          toast(`Đã thêm MCP: ${name}`);
+          return;
+        }
+        const mcpDel = e.target.closest('.mcp-del');
+        if (mcpDel) {
+          const removed = state.mcpServers.splice(Number(mcpDel.getAttribute('data-del-mcp')), 1);
+          renderSettingsBody();
+          if (removed[0]) toast(`Đã xóa MCP: ${removed[0].name}`);
+          return;
+        }
+        const mcpBtn = e.target.closest('.mcp-toggle');
+        if (mcpBtn) {
+          const i = Number(mcpBtn.getAttribute('data-toggle-mcp'));
+          state.mcpServers[i].enabled = !state.mcpServers[i].enabled;
+          renderSettingsBody();
+          return;
+        }
+        const delSec = e.target.closest('.del-secret-btn');
+        if (delSec) {
+          state.secrets.splice(Number(delSec.getAttribute('data-del-secret')), 1);
+          renderSettingsBody();
+          return;
+        }
+        if (e.target.closest('#add-secret-btn')) {
+          state.secrets.push({ name: `CUSTOM_KEY_${state.secrets.length + 1}`, value: '••••••••' });
+          renderSettingsBody();
+          toast('Đã thêm secret mẫu');
+        }
+      });
+      $('settings-reset-btn').addEventListener('click', () => {
+        settingsDraft = { ...state.settings };
+        applyThemePreview(state.settings.theme);
+        updateSettingsDirty(false);
+        renderSettingsBody();
+      });
+      $('settings-save-btn').addEventListener('click', async () => {
+        state.settings = { ...settingsDraft };
+        cur().maxIterations = Number(state.settings.maxIterations) || 20;
+        applyThemePreview(state.settings.theme);
+        updateSettingsDirty(false);
+        renderWorkspacePanel();
+        if (state.backendConnected) {
+          await persistSettingsBundle(false);
+        } else {
+          toast('Đã lưu Settings');
+        }
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          openCmdk($('cmdk-modal').classList.contains('hidden'));
+        } else if (e.key === 'Escape') {
+          openCmdk(false);
+          openSettings(false);
+          closeMenus();
+        }
+      });
+
+      async function hydrateFromBackend() {
+        try {
+          const health = await fetchHealth();
+          if (!health || health.status !== 'ok') return;
+          state.backendConnected = true;
+          state.backendMode = health.mode || (health.llmConfigured ? 'live' : 'demo');
+
+          const [ws, settingsRes, filesRes, diffsRes, sessionsRes] = await Promise.all([
+            fetchWorkspace(),
+            fetchSettings(),
+            fetchFiles('', 300),
+            fetchDiffs(),
+            fetchSessions(),
+          ]);
+
+          if (ws) {
+            state.project = ws.project || state.project;
+            state.branch = ws.branch || state.branch;
+            const projSel = $('project-select');
+            if (projSel) {
+              projSel.innerHTML = `<option value="${esc(state.project)}" class="bg-elevated text-ink">${esc(state.project)}</option>`;
+              projSel.value = state.project;
+            }
+          }
+
+          if (settingsRes) {
+            if (settingsRes.model) state.model = settingsRes.model;
+            if (settingsRes.policy) state.policy = settingsRes.policy;
+            if (settingsRes.settings) {
+              state.settings = { ...state.settings, ...settingsRes.settings };
+              applyThemePreview(state.settings.theme);
+            }
+            if (Array.isArray(settingsRes.subagents)) state.subagents = settingsRes.subagents;
+            if (Array.isArray(settingsRes.secrets)) state.secrets = settingsRes.secrets;
+            if (Array.isArray(settingsRes.integrations)) state.integrations = settingsRes.integrations;
+            if (Array.isArray(settingsRes.mcpServers)) state.mcpServers = settingsRes.mcpServers;
+          }
+
+          if (filesRes && Array.isArray(filesRes.files) && filesRes.files.length) {
+            state.workspaceFiles = filesRes.files;
+            state.fileCache = {};
+            state.selectedFile = filesRes.files[0].path;
+            loadWorkspaceFile(state.selectedFile);
+          }
+
+          if (sessionsRes && Array.isArray(sessionsRes.sessions) && sessionsRes.sessions.length) {
+            state.sessions = sessionsRes.sessions;
+            state.activeSessionId = sessionsRes.sessions[0].id;
+          }
+
+          if (diffsRes && Array.isArray(diffsRes.diffs)) {
+            cur().diffs = diffsRes.diffs;
+          }
+
+          state.terminal = [];
+          updateApiStatusCard();
+          renderAll();
+        } catch (_) {
+          // Offline preview fallback when opened without FastAPI server
+          state.backendConnected = false;
+          state.backendMode = 'offline';
+          updateApiStatusCard();
+        }
+      }
+
+      renderAll();
+      hydrateFromBackend();
+    })();
+  
+  

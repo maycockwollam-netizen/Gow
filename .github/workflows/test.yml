@@ -33,7 +33,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install -e ".[dev,llm,tokens]"
+        run: pip install -e ".[dev,llm,tokens,server]"
 
       - name: Type check
         run: mypy
@@ -53,7 +53,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: Install dependencies
-        run: pip install -e ".[dev,llm,tokens,otel]"
+        run: pip install -e ".[dev,llm,tokens,otel,server]"
 
       - name: Run tests (with coverage gate)
         run: pytest -q --cov --cov-report=term-missing

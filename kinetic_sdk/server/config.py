@@ -1,0 +1,75 @@
+"""Configuration for the Gow FastAPI + SSE web server."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _default_static_dir(workspace_root: Path) -> Path | None:
+    """Locate bundled ``web_ui`` assets if present next to the repo or package."""
+    candidates = [
+        workspace_root / "web_ui",
+        Path(__file__).resolve().parents[2] / "web_ui",
+    ]
+    for path in candidates:
+        if (path / "index.html").is_file():
+            return path
+    return None
+
+
+@dataclass
+class ServerConfig:
+    """Runtime configuration for :func:`kinetic_sdk.server.create_app`.
+
+    Attributes:
+        workspace_root: Directory that tools (files, git, terminal) are
+            confined to. Defaults to the current working directory.
+        state_dir: Directory where persistent settings and sessions are stored.
+            Defaults to ``<workspace_root>/.gow``.
+        static_dir: Optional directory containing ``gow-web-ui`` static assets
+            (``index.html``, ``src/``, ``styles/``). When present, mounted at
+            ``/`` so UI and API share the same origin.
+        host: Bind address for ``uvicorn``.
+        port: TCP port for ``uvicorn``.
+        cors_origins: Allowed CORS origins (defaults to localhost dev origins).
+        allow_mock_fallback: When ``True`` (default) and no LLM API key is
+            configured, runs a realistic local demo ``AsyncAgent`` backed by
+            ``MockLLMClient`` so every UI feature (SSE, tools, approvals,
+            files, diffs) works out of the box.
+        terminal_timeout_seconds: Hard wall-clock limit for terminal commands.
+        approval_timeout_seconds: Maximum time to wait for a user Allow/Deny
+            response before denying the tool call fail-closed.
+    """
+
+    workspace_root: Path = field(default_factory=lambda: Path(os.getcwd()).resolve())
+    state_dir: Path | None = None
+    static_dir: Path | None = None
+    host: str = "127.0.0.1"
+    port: int = 8000
+    cors_origins: tuple[str, ...] = (
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+        "http://localhost:3000",
+    )
+    allow_mock_fallback: bool = True
+    terminal_timeout_seconds: float = 120.0
+    approval_timeout_seconds: float = 300.0
+
+    def __post_init__(self) -> None:
+        self.workspace_root = Path(self.workspace_root).expanduser().resolve()
+        if not self.workspace_root.is_dir():
+            raise ValueError(
+                f"workspace_root is not an existing directory: {self.workspace_root}"
+            )
+        if self.state_dir is None:
+            self.state_dir = self.workspace_root / ".gow"
+        else:
+            self.state_dir = Path(self.state_dir).expanduser().resolve()
+        if self.static_dir is None:
+            self.static_dir = _default_static_dir(self.workspace_root)
+        else:
+            self.static_dir = Path(self.static_dir).expanduser().resolve()

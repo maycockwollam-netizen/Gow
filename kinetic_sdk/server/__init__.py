@@ -1,0 +1,65 @@
+"""Web server package for Gow (FastAPI + SSE + gow-web-ui).
+
+FastAPI and Uvicorn are optional dependencies (install via
+``pip install -e ".[server]"``). Importing ``ServerConfig``, ``SettingsStore``,
+or ``SessionManager`` stays lightweight; :func:`create_app` imports FastAPI
+lazily so core SDK imports never break when the ``server`` extra is absent.
+"""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from kinetic_sdk.server.config import ServerConfig
+from kinetic_sdk.server.session_manager import (
+    LLMFactory,
+    SessionManager,
+    SessionRecord,
+    WebServerPermissionPolicy,
+)
+from kinetic_sdk.server.settings_store import SettingsStore
+
+if TYPE_CHECKING:  # pragma: no cover
+    from fastapi import FastAPI
+
+
+def create_app(
+    config: ServerConfig | None = None,
+    *,
+    llm_factory: LLMFactory | None = None,
+) -> "FastAPI":
+    """Build the FastAPI + SSE application (requires the ``server`` extra)."""
+    try:
+        from kinetic_sdk.server.app import create_app as _create_app
+    except ImportError as exc:  # pragma: no cover - optional dependency guard
+        raise ImportError(
+            "FastAPI is required for kinetic_sdk.server.create_app(). "
+            "Install it with: pip install -e '.[server]'"
+        ) from exc
+    return _create_app(config, llm_factory=llm_factory)
+
+
+def run_server(config: ServerConfig | None = None, **uvicorn_kwargs: Any) -> None:
+    """Start the Gow web server using Uvicorn."""
+    try:
+        import uvicorn
+    except ImportError as exc:  # pragma: no cover - optional dependency guard
+        raise ImportError(
+            "Uvicorn is required to run the Gow web server. "
+            "Install it with: pip install -e '.[server]'"
+        ) from exc
+    cfg = config or ServerConfig()
+    app = create_app(cfg)
+    uvicorn.run(app, host=cfg.host, port=cfg.port, **uvicorn_kwargs)
+
+
+__all__ = [
+    "LLMFactory",
+    "ServerConfig",
+    "SessionManager",
+    "SessionRecord",
+    "SettingsStore",
+    "WebServerPermissionPolicy",
+    "create_app",
+    "run_server",
+]
