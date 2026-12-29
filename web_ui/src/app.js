@@ -12,6 +12,7 @@ import {
   fetchDiffs,
   runTerminal,
   fetchSessions,
+  fetchSession,
   createSession,
   updateSession,
   deleteSession,
@@ -934,6 +935,43 @@ import {
         });
       }
 
+      function mergeServerSession(localSess, serverSess) {
+        if (!serverSess) return;
+        const openById = new Map((localSess.items || []).map((it) => [it.id, it.open]));
+        if (serverSess.title) localSess.title = serverSess.title;
+        if (typeof serverSess.tokens === 'number') localSess.tokens = serverSess.tokens;
+        if (typeof serverSess.cost === 'number') localSess.cost = serverSess.cost;
+        if (typeof serverSess.iterations === 'number') localSess.iterations = serverSess.iterations;
+        if (typeof serverSess.maxIterations === 'number') localSess.maxIterations = serverSess.maxIterations;
+        if (serverSess.gateStatus) localSess.gateStatus = serverSess.gateStatus;
+        if (Array.isArray(serverSess.plan)) localSess.plan = serverSess.plan;
+        if (Array.isArray(serverSess.diffs)) localSess.diffs = serverSess.diffs;
+        if (Array.isArray(serverSess.events)) localSess.events = serverSess.events;
+        if (Array.isArray(serverSess.items)) {
+          localSess.items = serverSess.items.map((it) =>
+            openById.has(it.id) ? { ...it, open: openById.get(it.id) } : it
+          );
+        }
+        const pendingAp = (localSess.items || []).find((it) => it.kind === 'approval' && !it.decision);
+        if (pendingAp && (!state.pendingApproval || state.pendingApproval.id !== pendingAp.id)) {
+          state.pendingApproval = {
+            id: pendingAp.id,
+            resolve: (dec) => {
+              if (dec === 'cancelled') return;
+              const normalized = dec === 'approved' ? 'approved' : 'denied';
+              pendingAp.decision = normalized;
+              state.pendingApproval = null;
+              renderAll();
+              resolveApproval(localSess.id, pendingAp.id, normalized).catch((err) => {
+                toast(`Lỗi gửi xác nhận: ${err.message}`);
+              });
+            },
+          };
+        } else if (!pendingAp && state.pendingApproval) {
+          state.pendingApproval = null;
+        }
+      }
+
       async function runBackendFlow(s, prompt, attached) {
         state.running = true;
         state.abortController = new AbortController();
@@ -944,6 +982,23 @@ import {
         renderAll();
 
         let activeAssistant = null;
+        let syncing = false;
+        const pollTimer = setInterval(async () => {
+          if (!state.running || syncing) return;
+          syncing = true;
+          try {
+            const snap = await fetchSession(s.id);
+            if (!state.running) return;
+            const prevSig = `${s.items.length}:${s.events.length}:${JSON.stringify(s.items[s.items.length - 1] || {})}`;
+            mergeServerSession(s, snap);
+            const nextSig = `${s.items.length}:${s.events.length}:${JSON.stringify(s.items[s.items.length - 1] || {})}`;
+            if (prevSig !== nextSig) renderAll();
+          } catch (_) {
+          } finally {
+            syncing = false;
+          }
+        }, 400);
+
         try {
           await sendPromptStream({
             sessionId: s.id,
@@ -961,21 +1016,25 @@ import {
 
               if (evType === 'agent.start') {
                 if (p.title) s.title = p.title;
+                if (p.userItem && p.userItem.id) userItem.id = p.userItem.id;
               } else if (evType === 'agent.turn_started') {
                 if (typeof p.iteration === 'number') s.iterations = p.iteration;
                 if (typeof p.maxIterations === 'number') s.maxIterations = p.maxIterations;
               } else if (evType === 'tool.started') {
-                s.items.push({
-                  id: p.id || uid('t'),
-                  kind: 'tool',
-                  verb: p.verb || p.tool || 'Tool',
-                  target: p.target || '',
-                  status: 'running',
-                  ms: 0,
-                  input: p.input || {},
-                  output: '',
-                  open: false,
-                });
+                const tid = p.id || uid('t');
+                if (!s.items.some((x) => x.id === tid)) {
+                  s.items.push({
+                    id: tid,
+                    kind: 'tool',
+                    verb: p.verb || p.tool || 'Tool',
+                    target: p.target || '',
+                    status: 'running',
+                    ms: 0,
+                    input: p.input || {},
+                    output: '',
+                    open: false,
+                  });
+                }
               } else if (evType === 'tool.finished') {
                 const target = s.items.find((x) => x.id === p.id);
                 if (target) {
@@ -985,14 +1044,17 @@ import {
                 }
               } else if (evType === 'permission.requested') {
                 const apId = p.approvalId || uid('ap');
-                const apItem = {
-                  id: apId,
-                  kind: 'approval',
-                  tool: p.tool || 'run_shell',
-                  command: p.command || '',
-                  decision: null,
-                };
-                s.items.push(apItem);
+                let apItem = s.items.find((x) => x.id === apId);
+                if (!apItem) {
+                  apItem = {
+                    id: apId,
+                    kind: 'approval',
+                    tool: p.tool || 'run_shell',
+                    command: p.command || '',
+                    decision: null,
+                  };
+                  s.items.push(apItem);
+                }
                 state.pendingApproval = {
                   id: apId,
                   resolve: (dec) => {
@@ -1013,8 +1075,10 @@ import {
                   state.pendingApproval = null;
                 }
               } else if (evType === 'agent.text_delta') {
+                const aid = p.id || uid('a');
+                activeAssistant = s.items.find((x) => x.id === aid) || activeAssistant;
                 if (!activeAssistant || (p.id && activeAssistant.id !== p.id)) {
-                  activeAssistant = { id: p.id || uid('a'), kind: 'assistant', text: '', streaming: true };
+                  activeAssistant = { id: aid, kind: 'assistant', text: '', streaming: true };
                   s.items.push(activeAssistant);
                 }
                 activeAssistant.text += p.delta || '';
@@ -1025,7 +1089,7 @@ import {
                 s.plan = p.plan;
               } else if (evType === 'verification.completed') {
                 if (p.gateStatus) s.gateStatus = p.gateStatus;
-                if (p.item) s.items.push(p.item);
+                if (p.item && !s.items.some((x) => x.id === p.item.id)) s.items.push(p.item);
               } else if (evType === 'agent.done') {
                 if (activeAssistant) activeAssistant.streaming = false;
                 if (typeof p.tokens === 'number') s.tokens = p.tokens;
@@ -1045,7 +1109,13 @@ import {
             s.items.push({ id: uid('sys'), kind: 'system', text: `Lỗi kết nối server: ${err.message}` });
           }
         } finally {
+          clearInterval(pollTimer);
+          try {
+            const finalSnap = await fetchSession(s.id);
+            mergeServerSession(s, finalSnap);
+          } catch (_) {}
           if (activeAssistant) activeAssistant.streaming = false;
+          s.items.forEach((it) => { if (it.streaming) it.streaming = false; });
           state.abortController = null;
           state.pendingApproval = null;
           state.running = false;

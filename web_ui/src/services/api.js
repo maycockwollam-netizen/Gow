@@ -51,6 +51,10 @@ export function fetchSessions() {
   return requestJson('/sessions');
 }
 
+export function fetchSession(sessionId) {
+  return requestJson(`/sessions/${encodeURIComponent(sessionId)}`);
+}
+
 export function createSession(title = 'Phiên mới') {
   return requestJson('/sessions', {
     method: 'POST',
