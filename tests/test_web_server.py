@@ -36,6 +36,7 @@ async def _asgi_request(
     *,
     query: dict[str, str] | None = None,
     json_body: Any = None,
+    headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, str], bytes]:
     """Invoke an ASGI app in-process and return ``(status, headers, body)``."""
     raw_body = b""
@@ -44,6 +45,9 @@ async def _asgi_request(
         raw_body = json.dumps(json_body).encode("utf-8")
         req_headers.append((b"content-type", b"application/json"))
         req_headers.append((b"content-length", str(len(raw_body)).encode("ascii")))
+    if headers:
+        for k, v in headers.items():
+            req_headers.append((k.lower().encode("latin-1"), v.encode("latin-1")))
 
     query_bytes = urlencode(query or {}).encode("ascii")
     scope = {
@@ -424,3 +428,393 @@ def test_fastapi_endpoints_and_static_ui(tmp_path: Path) -> None:
         assert st == 404
 
     asyncio.run(exercise())
+
+
+# --- Đợt 1 hardening & real wiring tests ---------------------------------
+
+
+def test_auth_middleware_and_terminal_disabled(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(
+        workspace_root=tmp_path,
+        static_dir=tmp_path,
+        auth_token="secret-tok-123",
+        allow_terminal=False,
+    )
+    app = create_app(cfg)
+
+    async def exercise() -> None:
+        # /api/health is public and advertises flags
+        st, _, body = await _asgi_request(app, "GET", "/api/health")
+        assert st == 200
+        health = json.loads(body)
+        assert health["authRequired"] is True
+        assert health["terminalEnabled"] is False
+
+        # Protected endpoints reject missing/wrong token
+        st, _, _ = await _asgi_request(app, "GET", "/api/workspace")
+        assert st == 401
+        st, _, _ = await _asgi_request(
+            app, "GET", "/api/workspace", headers={"Authorization": "Bearer wrong"}
+        )
+        assert st == 401
+
+        # Valid Bearer token and X-Gow-Token succeed
+        st, _, _ = await _asgi_request(
+            app,
+            "GET",
+            "/api/workspace",
+            headers={"Authorization": "Bearer secret-tok-123"},
+        )
+        assert st == 200
+        st, _, _ = await _asgi_request(
+            app,
+            "GET",
+            "/api/sessions",
+            headers={"X-Gow-Token": "secret-tok-123"},
+        )
+        assert st == 200
+
+        # /api/auth/verify checks token validity
+        st, _, _ = await _asgi_request(
+            app, "POST", "/api/auth/verify", json_body={"token": "bad"}
+        )
+        assert st == 401
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/auth/verify", json_body={"token": "secret-tok-123"}
+        )
+        assert st == 200
+        assert json.loads(body) == {"ok": True, "authRequired": True}
+
+        # Disabled terminal returns 403 even when authenticated
+        st, _, _ = await _asgi_request(
+            app,
+            "POST",
+            "/api/terminal",
+            json_body={"command": "echo nope"},
+            headers={"Authorization": "Bearer secret-tok-123"},
+        )
+        assert st == 403
+
+    asyncio.run(exercise())
+
+
+def test_settings_store_28_providers_subagent_models_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kinetic_sdk.server.settings_store import (
+        PROVIDER_ENV_KEYS,
+        PROVIDER_MODEL_PREFIX,
+    )
+
+    for env_var in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GEMINI_API_KEY", "LLM_API_KEY"):
+        monkeypatch.delenv(env_var, raising=False)
+
+    assert len(PROVIDER_ENV_KEYS) >= 28
+    assert set(PROVIDER_ENV_KEYS.keys()) <= set(PROVIDER_MODEL_PREFIX.keys())
+
+    store = SettingsStore(tmp_path / ".gow" / "settings.json")
+    store.update(
+        {
+            "settings": {
+                "gitName": "Test Author",
+                "gitEmail": "author@example.com",
+            },
+            "secrets": [
+                {"name": "ANTHROPIC_API_KEY", "value": "sk-ant-test-123456"},
+                {"name": "GEMINI_API_KEY", "value": "AIza-test-987654"},
+                {"name": "CUSTOM_TOKEN", "value": "tok-custom"},
+            ],
+        }
+    )
+
+    ant_model, ant_key, ant_base = store.resolve_llm_config_for_model("claude-3.7-sonnet")
+    assert ant_model == "anthropic/claude-3.7-sonnet"
+    assert ant_key == "sk-ant-test-123456"
+    assert ant_base is None
+
+    gem_model, gem_key, gem_base = store.resolve_llm_config_for_model("gemini-2.5-flash")
+    assert gem_model == "gemini/gemini-2.5-flash"
+    assert gem_key == "AIza-test-987654"
+    assert gem_base is None
+
+    secret_map = store.get_secret_map()
+    assert secret_map["ANTHROPIC_API_KEY"] == "sk-ant-test-123456"
+    assert secret_map["CUSTOM_TOKEN"] == "tok-custom"
+
+    git_env = store.get_git_env()
+    assert git_env["GIT_AUTHOR_NAME"] == "Test Author"
+    assert git_env["GIT_AUTHOR_EMAIL"] == "author@example.com"
+    assert git_env["GIT_COMMITTER_NAME"] == "Test Author"
+
+    rt_env = store.get_runtime_env()
+    assert rt_env["CUSTOM_TOKEN"] == "tok-custom"
+    assert rt_env["GIT_AUTHOR_EMAIL"] == "author@example.com"
+
+
+def test_uploads_and_multimodal_image_prompt(tmp_path: Path) -> None:
+    import base64
+
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path, max_upload_bytes=1024)
+    store = SettingsStore(cfg.state_dir / "settings.json")  # type: ignore[operator]
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        return MockLLMClient([text_response("I see the attached image.")])
+
+    mgr = SessionManager(cfg, store, llm_factory=factory)
+    app = create_app(cfg, llm_factory=factory)
+
+    png_1x1 = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+    )
+    png_data_url = "data:image/png;base64," + base64.b64encode(png_1x1).decode("ascii")
+    txt_b64 = base64.b64encode(b"hello attachment\n").decode("ascii")
+
+    async def exercise() -> None:
+        # Text upload
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/uploads",
+            json_body={"filename": "note.txt", "contentBase64": txt_b64, "mediaType": "text/plain"},
+        )
+        assert st == 200
+        txt_meta = json.loads(body)
+        assert txt_meta["isImage"] is False
+        assert txt_meta["uploadId"].startswith("up_")
+
+        # Image upload via DataURL
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/uploads",
+            json_body={"filename": "pixel.png", "contentBase64": png_data_url},
+        )
+        assert st == 200
+        img_meta = json.loads(body)
+        assert img_meta["isImage"] is True
+        img_id = img_meta["uploadId"]
+
+        # Invalid base64 -> 400
+        st, _, _ = await _asgi_request(
+            app,
+            "POST",
+            "/api/uploads",
+            json_body={"filename": "bad.txt", "contentBase64": "!!!not-base64!!!"},
+        )
+        assert st == 400
+
+        # Oversized upload -> 400
+        big_b64 = base64.b64encode(b"x" * 2048).decode("ascii")
+        st, _, _ = await _asgi_request(
+            app,
+            "POST",
+            "/api/uploads",
+            json_body={"filename": "big.bin", "contentBase64": big_b64},
+        )
+        assert st == 400
+
+        # Stream multimodal prompt referencing uploaded image + text
+        sess = mgr.create_session("Multimodal test")
+        frames: list[dict[str, Any]] = []
+        async for chunk in mgr.stream_prompt(
+            sess.id,
+            prompt="What is in this image?",
+            mode="build",
+            policy="auto",
+            uploads=[txt_meta["uploadId"], img_id],
+        ):
+            frames.extend(_parse_sse_frames(chunk.encode("utf-8")))
+
+        assert any(f["type"] == "agent.done" for f in frames)
+        rec = mgr.get_session(sess.id)
+        assert rec is not None
+        user_msgs = [m for m in rec.conversation.messages if m.get("role") == "user"]
+        assert user_msgs
+        content = user_msgs[-1].get("content")
+        assert isinstance(content, list)
+        assert any(
+            isinstance(part, dict) and part.get("type") in ("image", "image_url")
+            for part in content
+        )
+
+    asyncio.run(exercise())
+
+
+def test_memory_endpoints_and_persistence(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.memory import JsonFileMemory
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    assert cfg.state_dir is not None
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    mem = JsonFileMemory(cfg.state_dir / "memory.json")
+    mem.add("remember pytest")
+    app = create_app(cfg)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(app, "GET", "/api/memory")
+        assert st == 200
+        after_add = json.loads(body)
+        assert after_add["enabled"] is True
+        assert after_add["count"] == 1
+        assert "remember pytest" in after_add["entries"][0]["text"]
+
+        st, _, body = await _asgi_request(app, "DELETE", "/api/memory")
+        assert st == 200
+        assert json.loads(body)["count"] == 0
+
+        st, _, body = await _asgi_request(app, "GET", "/api/memory")
+        assert st == 200
+        assert json.loads(body)["count"] == 0
+
+    asyncio.run(exercise())
+
+
+def test_context_condenser_and_real_compact(tmp_path: Path) -> None:
+    from kinetic_sdk.context import NoopContextManager, SimpleTruncateContextManager
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    store = SettingsStore(cfg.state_dir / "settings.json")  # type: ignore[operator]
+    mgr = SessionManager(cfg, store)
+
+    raw_disabled = {"settings": {"condenserEnabled": False, "condenserKind": "llm_summarizing"}}
+    assert isinstance(
+        mgr._build_context_manager(
+            raw_disabled, resolved_model="gpt-4o", api_key=None, api_base=None, is_demo=True
+        ),
+        NoopContextManager,
+    )
+
+    raw_noop = {"settings": {"condenserEnabled": True, "condenserKind": "no_op"}}
+    assert isinstance(
+        mgr._build_context_manager(
+            raw_noop, resolved_model="gpt-4o", api_key=None, api_base=None, is_demo=True
+        ),
+        NoopContextManager,
+    )
+
+    raw_active = {"settings": {"condenserEnabled": True, "condenserKind": "llm_summarizing"}}
+    cm = mgr._build_context_manager(
+        raw_active, resolved_model="gpt-4o", api_key=None, api_base=None, is_demo=True
+    )
+    assert isinstance(cm, SimpleTruncateContextManager)
+
+    sess = mgr.create_session("Compact test")
+    sess.conversation.add_user_message("first prompt")
+    sess.conversation.add_assistant_text("first reply")
+    sess.conversation.add_user_message("second prompt")
+    sess.tokens = 500
+    compacted = mgr.compact_session(sess.id)
+    assert compacted is not None
+    assert any(it["kind"] == "system" and "context" in it["text"].lower() for it in compacted["items"])
+
+
+def test_subagent_per_model_llm_factory(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    store = SettingsStore(cfg.state_dir / "settings.json")  # type: ignore[operator]
+    store.update({"secrets": [{"name": "ANTHROPIC_API_KEY", "value": "sk-ant-sub"}]})
+
+    seen_calls: list[tuple[str, str | None, str | None]] = []
+
+    def factory(model: str, api_key: str | None, api_base: str | None) -> MockLLMClient:
+        seen_calls.append((model, api_key, api_base))
+        return MockLLMClient([text_response("sub ok")])
+
+    mgr = SessionManager(cfg, store, llm_factory=factory)
+    sub_factory = mgr._build_subagent_llm_factory(is_demo=False)
+    client = sub_factory("claude-3.7-sonnet")
+    assert isinstance(client, MockLLMClient)
+    assert seen_calls == [("anthropic/claude-3.7-sonnet", "sk-ant-sub", None)]
+
+
+def test_mcp_config_builder_and_scope_permission_gating() -> None:
+    from kinetic_sdk.secret import SecretRegistry
+    from kinetic_sdk.server.mcp_manager import build_mcp_config
+
+    secrets = SecretRegistry([])
+
+    stdio_cfg = build_mcp_config(
+        {"name": "fs", "transport": "stdio", "endpoint": "npx -y @mcp/fs .", "scope": "read_only", "enabled": True},
+        secrets,
+    )
+    assert stdio_cfg is not None
+
+    sse_cfg = build_mcp_config(
+        {"name": "remote", "transport": "sse", "endpoint": "http://localhost:3100/sse", "scope": "search", "enabled": True},
+        secrets,
+    )
+    assert sse_cfg is not None
+
+    assert (
+        build_mcp_config(
+            {"name": "pg", "transport": "sse", "endpoint": "http://localhost:3100/sse", "scope": "blocked", "enabled": True},
+            secrets,
+        )
+        is None
+    )
+    assert (
+        build_mcp_config(
+            {"name": "off", "transport": "stdio", "endpoint": "echo hi", "scope": "read_only", "enabled": False},
+            secrets,
+        )
+        is None
+    )
+
+    tools = {"mcp_fs__read", "mcp_gh__create", "memory"}
+    scopes = {"mcp_fs__read": "read_only", "mcp_gh__create": "issues, pr"}
+
+    review = WebServerPermissionPolicy(
+        mode="review", policy="auto", allowed_tools=tools, mcp_tool_scopes=scopes
+    )
+    assert review.check("mcp_fs__read", {}).allowed is True
+    assert review.check("mcp_gh__create", {}).allowed is False
+    assert review.check("memory", {"action": "search"}).allowed is True
+    assert review.check("memory", {"action": "store"}).allowed is False
+
+    ask_build = WebServerPermissionPolicy(
+        mode="build", policy="ask", allowed_tools=tools, mcp_tool_scopes=scopes
+    )
+    read_dec = ask_build.check("mcp_fs__read", {})
+    assert read_dec.allowed is True and read_dec.requires_confirmation is False
+    mut_dec = ask_build.check("mcp_gh__create", {})
+    assert mut_dec.allowed is True and mut_dec.requires_confirmation is True
+
+
+def test_settings_test_llm_endpoint(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        return MockLLMClient([text_response("OK")])
+
+    app = create_app(cfg, llm_factory=factory)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/settings/test-llm",
+            json_body={"model": "gpt-4o-mini"},
+        )
+        assert st == 200
+        res = json.loads(body)
+        assert res["ok"] is True
+        assert res["model"] == "gpt-4o-mini"
+
+    asyncio.run(exercise())
+

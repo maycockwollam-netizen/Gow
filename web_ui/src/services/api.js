@@ -2,10 +2,34 @@
 export const API_BASE_URL =
   window.GOW_API_BASE || new URL('api', document.baseURI).toString().replace(/\/$/, '');
 
+const AUTH_STORAGE_KEY = 'gow_auth_token';
+
+export function getAuthToken() {
+  try {
+    return localStorage.getItem(AUTH_STORAGE_KEY) || '';
+  } catch (_) {
+    return '';
+  }
+}
+
+export function setAuthToken(token) {
+  try {
+    if (token) localStorage.setItem(AUTH_STORAGE_KEY, token);
+    else localStorage.removeItem(AUTH_STORAGE_KEY);
+  } catch (_) {}
+}
+
+function buildAuthHeaders(extra = {}) {
+  const token = getAuthToken();
+  const headers = { 'Content-Type': 'application/json', ...extra };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
 async function requestJson(path, options = {}) {
   const res = await fetch(`${API_BASE_URL}${path}`, {
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
+    headers: buildAuthHeaders(options.headers || {}),
   });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
@@ -13,13 +37,22 @@ async function requestJson(path, options = {}) {
       const body = await res.json();
       if (body && body.detail) detail = body.detail;
     } catch (_) {}
-    throw new Error(detail);
+    const err = new Error(detail);
+    err.status = res.status;
+    throw err;
   }
   return res.json();
 }
 
 export function fetchHealth() {
   return requestJson('/health');
+}
+
+export function verifyAuthToken(token) {
+  return requestJson('/auth/verify', {
+    method: 'POST',
+    body: JSON.stringify({ token }),
+  });
 }
 
 export function fetchWorkspace() {
@@ -44,6 +77,13 @@ export function runTerminal(command, cwd = null) {
   return requestJson('/terminal', {
     method: 'POST',
     body: JSON.stringify({ command, cwd }),
+  });
+}
+
+export function uploadFile({ filename, contentBase64, mediaType = '' }) {
+  return requestJson('/uploads', {
+    method: 'POST',
+    body: JSON.stringify({ filename, contentBase64, mediaType }),
   });
 }
 
@@ -108,6 +148,30 @@ export function saveSettings(bundle) {
   });
 }
 
+export function testLlmConnection(draft = null) {
+  return requestJson('/settings/test-llm', {
+    method: 'POST',
+    body: JSON.stringify(draft || {}),
+  });
+}
+
+export function testMcpServer(server) {
+  return requestJson('/mcp/test', {
+    method: 'POST',
+    body: JSON.stringify(server),
+  });
+}
+
+export function fetchMemory() {
+  return requestJson('/memory');
+}
+
+export function clearMemory() {
+  return requestJson('/memory', {
+    method: 'DELETE',
+  });
+}
+
 export async function sendPromptStream({
   sessionId,
   prompt,
@@ -115,17 +179,20 @@ export async function sendPromptStream({
   model,
   policy,
   files = [],
+  uploads = [],
   signal,
   onEvent,
 }) {
   const res = await fetch(`${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}/events`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt, mode, model, policy, files }),
+    headers: buildAuthHeaders(),
+    body: JSON.stringify({ prompt, mode, model, policy, files, uploads }),
     signal,
   });
   if (!res.ok || !res.body) {
-    throw new Error(`HTTP ${res.status} when connecting to ${API_BASE_URL}`);
+    const err = new Error(`HTTP ${res.status} when connecting to ${API_BASE_URL}`);
+    err.status = res.status;
+    throw err;
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder();

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import copy
 import json
+import logging
+import re
 import threading
 import time
 import uuid
@@ -15,12 +18,21 @@ from typing import Any, AsyncIterator, Callable
 
 from kinetic_sdk import ConversationState, Event, EventBus, Tool
 from kinetic_sdk.agent import AsyncAgent, RunBudget, TestGateVerifier
+from kinetic_sdk.context import (
+    ContextManager,
+    NoopContextManager,
+    SimpleTruncateContextManager,
+    SummarizingContextManager,
+)
 from kinetic_sdk.files import ApplyPatchTool, FileTool, GlobTool, GrepTool
 from kinetic_sdk.git import GitTool
 from kinetic_sdk.hooks import HookContext, HookPoint, HookRegistry, HookResult
 from kinetic_sdk.llm import AsyncLLMClient, LLMClient
+from kinetic_sdk.memory import JsonFileMemory, MemoryError, MemoryTool
+from kinetic_sdk.secret import DictSecretProvider, EnvSecretProvider, SecretRegistry
 from kinetic_sdk.security import PermissionDecision, PermissionPolicy, redact_secrets
 from kinetic_sdk.server.config import ServerConfig
+from kinetic_sdk.server.mcp_manager import MCPManager
 from kinetic_sdk.server.settings_store import SettingsStore
 from kinetic_sdk.server.workspace_ops import get_git_diffs, read_workspace_file
 from kinetic_sdk.subagent import AsyncDelegateTool, SubagentSpec
@@ -28,10 +40,15 @@ from kinetic_sdk.terminal import TerminalTool
 from kinetic_sdk.testing import MockLLMClient, text_response, tool_response
 from kinetic_sdk.workspace import LocalWorkspace
 
+logger = logging.getLogger(__name__)
+
 LLMFactory = Callable[[str, str | None, str | None], AsyncLLMClient | LLMClient]
 
 READ_ONLY_TOOLS = frozenset({"file_editor", "glob", "grep", "git"})
 MUTATING_GIT_ACTIONS = frozenset({"add", "commit", "push", "pull", "checkout", "branch"})
+IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
+_UPLOAD_ID_RE = re.compile(r"^up_[0-9a-f]{8,32}$")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _now_ts() -> str:
@@ -47,7 +64,7 @@ def _uid(prefix: str) -> str:
 
 
 class WebServerPermissionPolicy(PermissionPolicy):
-    """Policy aligning Gow web UI mode (build/plan/review) and policy (ask/auto)."""
+    """Policy aligning Gow web UI mode (build/plan/review), MCP scopes, and policy (ask/auto)."""
 
     def __init__(
         self,
@@ -55,16 +72,34 @@ class WebServerPermissionPolicy(PermissionPolicy):
         mode: str = "build",
         policy: str = "ask",
         allowed_tools: set[str] | frozenset[str] | None = None,
+        mcp_tool_scopes: dict[str, str] | None = None,
     ) -> None:
         self.mode = mode
         self.policy = policy
         self.allowed_tools = frozenset(allowed_tools or ())
+        self.mcp_tool_scopes: dict[str, str] = dict(mcp_tool_scopes or {})
 
     def check(self, tool_name: str, tool_input: dict[str, Any]) -> PermissionDecision:
         if tool_name not in self.allowed_tools:
             return PermissionDecision(
                 allowed=False,
                 reason=f"tool {tool_name!r} is not enabled in {self.mode!r} mode",
+            )
+
+        mcp_scope = self.mcp_tool_scopes.get(tool_name)
+        if mcp_scope is not None:
+            is_read_only = mcp_scope.lower() == "read_only"
+            if self.mode in ("plan", "review") and not is_read_only:
+                return PermissionDecision(
+                    allowed=False,
+                    reason=f"MCP tool {tool_name!r} (scope={mcp_scope!r}) is disabled in {self.mode!r} mode",
+                )
+            if self.policy == "auto" or is_read_only:
+                return PermissionDecision(allowed=True, reason=f"MCP tool allowed (scope={mcp_scope})")
+            return PermissionDecision(
+                allowed=True,
+                reason=f"MCP tool {tool_name!r} (scope={mcp_scope}) requires user confirmation",
+                requires_confirmation=True,
             )
 
         if self.mode in ("plan", "review"):
@@ -77,6 +112,11 @@ class WebServerPermissionPolicy(PermissionPolicy):
                 return PermissionDecision(
                     allowed=False,
                     reason=f"mutating git action is disabled in {self.mode!r} mode",
+                )
+            if tool_name == "memory" and tool_input.get("action") in ("store", "clear"):
+                return PermissionDecision(
+                    allowed=False,
+                    reason=f"memory writes are disabled in {self.mode!r} mode",
                 )
 
         if self.policy == "auto":
@@ -288,7 +328,12 @@ class SessionManager:
         self.settings_store = settings_store
         self._llm_factory = llm_factory
         self._lock = threading.Lock()
-        self._sessions_path = (config.state_dir or config.workspace_root / ".gow") / "sessions.json"
+        self._state_dir = config.state_dir or (config.workspace_root / ".gow")
+        self._sessions_path = self._state_dir / "sessions.json"
+        self._uploads_dir = self._state_dir / "uploads"
+        self._memory_path = self._state_dir / "memory.json"
+        self._mcp_manager = MCPManager()
+        self._memory: JsonFileMemory | None = None
         self._sessions: dict[str, SessionRecord] = {}
         self._active_runs: dict[str, ActiveRun] = {}
         self._load_sessions()
@@ -318,6 +363,127 @@ class SessionManager:
         tmp = self._sessions_path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
         tmp.replace(self._sessions_path)
+
+    # --- persistent memory ---------------------------------------------
+
+    def _get_memory_provider(self) -> JsonFileMemory | None:
+        settings = self.settings_store.get_raw()["settings"]
+        if not settings.get("persistentMemory", True):
+            return None
+        with self._lock:
+            if self._memory is None:
+                self._memory_path.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    self._memory = JsonFileMemory(self._memory_path)
+                except MemoryError as exc:
+                    logger.warning("Resetting unreadable memory file %s: %s", self._memory_path, exc)
+                    try:
+                        self._memory_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    self._memory = JsonFileMemory(self._memory_path)
+            return self._memory
+
+    def get_memory_summary(self) -> dict[str, Any]:
+        settings = self.settings_store.get_raw()["settings"]
+        enabled = bool(settings.get("persistentMemory", True))
+        mem = self._get_memory_provider()
+        if mem is None:
+            return {"enabled": enabled, "count": 0, "entries": []}
+        entries = mem.all()
+        return {
+            "enabled": enabled,
+            "count": len(entries),
+            "entries": [
+                {
+                    "id": e.id,
+                    "text": e.text[:300],
+                    "metadata": dict(e.metadata or {}),
+                }
+                for e in entries[-50:]
+            ],
+        }
+
+    def clear_memory(self) -> dict[str, Any]:
+        mem = self._get_memory_provider()
+        if mem is not None:
+            mem.clear()
+        return {"ok": True, "count": 0}
+
+    # --- uploads -------------------------------------------------------
+
+    def save_upload(
+        self,
+        filename: str,
+        content_b64: str,
+        media_type: str = "",
+    ) -> dict[str, Any]:
+        """Decode and persist an uploaded file or image under ``<state_dir>/uploads``."""
+        raw_b64 = (content_b64 or "").strip()
+        detected_media = (media_type or "").strip().lower()
+        if raw_b64.startswith("data:") and ";base64," in raw_b64:
+            header, raw_b64 = raw_b64.split(";base64,", 1)
+            if not detected_media:
+                detected_media = header[5:].split(";", 1)[0].strip().lower()
+        try:
+            data = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"Invalid base64 upload payload: {exc}") from exc
+        if not data:
+            raise ValueError("Uploaded file is empty")
+        if len(data) > self.config.max_upload_bytes:
+            raise ValueError(
+                f"Upload exceeds limit ({len(data)} > {self.config.max_upload_bytes} bytes)"
+            )
+        safe_name = _SAFE_FILENAME_RE.sub("_", Path(filename or "upload.bin").name).strip("._") or "upload.bin"
+        upload_id = _uid("up")
+        is_image = detected_media in IMAGE_MEDIA_TYPES
+        if not detected_media:
+            ext = Path(safe_name).suffix.lower()
+            ext_map = {
+                ".png": "image/png",
+                ".jpg": "image/jpeg",
+                ".jpeg": "image/jpeg",
+                ".webp": "image/webp",
+                ".gif": "image/gif",
+                ".txt": "text/plain",
+                ".md": "text/markdown",
+                ".py": "text/x-python",
+                ".js": "text/javascript",
+                ".json": "application/json",
+            }
+            detected_media = ext_map.get(ext, "application/octet-stream")
+            is_image = detected_media in IMAGE_MEDIA_TYPES
+
+        meta = {
+            "uploadId": upload_id,
+            "filename": safe_name,
+            "mediaType": detected_media,
+            "size": len(data),
+            "isImage": is_image,
+        }
+        self._uploads_dir.mkdir(parents=True, exist_ok=True)
+        (self._uploads_dir / f"{upload_id}.bin").write_bytes(data)
+        (self._uploads_dir / f"{upload_id}.json").write_text(
+            json.dumps(meta, ensure_ascii=False), encoding="utf-8"
+        )
+        return meta
+
+    def get_upload(self, upload_id: str) -> tuple[dict[str, Any], bytes] | None:
+        if not _UPLOAD_ID_RE.match(upload_id or ""):
+            return None
+        meta_path = self._uploads_dir / f"{upload_id}.json"
+        bin_path = self._uploads_dir / f"{upload_id}.bin"
+        if not meta_path.is_file() or not bin_path.is_file():
+            return None
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            data = bin_path.read_bytes()
+        except (OSError, json.JSONDecodeError):
+            return None
+        if not isinstance(meta, dict):
+            return None
+        return meta, data
 
     # --- session CRUD --------------------------------------------------
 
@@ -380,21 +546,73 @@ class SessionManager:
             self._persist_sessions()
         return existed
 
+    def _build_context_manager(
+        self,
+        raw_bundle: dict[str, Any],
+        *,
+        resolved_model: str,
+        api_key: str | None,
+        api_base: str | None,
+        is_demo: bool,
+        event_bus: EventBus | None = None,
+    ) -> ContextManager:
+        settings = raw_bundle["settings"]
+        if not settings.get("condenserEnabled", True):
+            return NoopContextManager()
+        kind = str(settings.get("condenserKind") or "llm_summarizing").strip()
+        if kind == "no_op":
+            return NoopContextManager()
+        try:
+            keep_last = max(1, int(settings.get("keepFirstEvents") or 2))
+        except (TypeError, ValueError):
+            keep_last = 2
+        has_credentials = bool(api_key or resolved_model.startswith("ollama/") or api_base)
+        if kind == "llm_summarizing" and not is_demo and has_credentials and _litellm_available():
+            from kinetic_sdk.llm import LiteLLMClient
+
+            sync_client = LiteLLMClient(
+                model=resolved_model,
+                api_key=api_key,
+                api_base=api_base,
+            )
+            return SummarizingContextManager(
+                keep_last_tool_results=keep_last,
+                summarizer_client=sync_client,
+                event_bus=event_bus,
+            )
+        return SimpleTruncateContextManager(keep_last_tool_results=keep_last)
+
     def compact_session(self, session_id: str) -> dict[str, Any] | None:
         rec = self.get_session(session_id)
         if rec is None:
             return None
+        raw_bundle = self.settings_store.get_raw()
+        resolved_model, api_key, api_base = self.settings_store.resolve_llm_config()
+        is_demo = not self.is_live_llm_configured()
+        ctx_mgr = self._build_context_manager(
+            raw_bundle,
+            resolved_model=resolved_model,
+            api_key=api_key,
+            api_base=api_base,
+            is_demo=is_demo,
+        )
         before_msgs = len(rec.conversation.messages)
         before_tokens = rec.tokens
-        if before_msgs > 4:
-            rec.conversation.messages = rec.conversation.messages[-4:]
-        rec.tokens = max(0, int(before_tokens * 0.35)) if before_tokens else 0
+        if isinstance(ctx_mgr, NoopContextManager):
+            ctx_mgr = SimpleTruncateContextManager(keep_last_tool_results=2)
+        rec.conversation = ctx_mgr.compact(rec.conversation)
+        after_msgs = len(rec.conversation.messages)
+        if before_msgs > 0 and after_msgs < before_msgs:
+            rec.tokens = max(0, int(before_tokens * (after_msgs / before_msgs)))
+        elif before_tokens:
+            rec.tokens = before_tokens
+        compaction_kind = type(ctx_mgr).__name__
         rec.items.append(
             {
                 "id": _uid("sys"),
                 "kind": "system",
                 "text": (
-                    f"Đã nén context: {before_msgs} → {len(rec.conversation.messages)} tin nhắn "
+                    f"Đã nén context ({compaction_kind}): {before_msgs} → {after_msgs} tin nhắn "
                     f"({before_tokens:,} → {rec.tokens:,} tokens)."
                 ),
             }
@@ -404,8 +622,9 @@ class SessionManager:
                 "ts": _now_ts(),
                 "type": "context.compacted",
                 "payload": {
+                    "manager": compaction_kind,
                     "beforeMessages": before_msgs,
-                    "afterMessages": len(rec.conversation.messages),
+                    "afterMessages": after_msgs,
                     "beforeTokens": before_tokens,
                     "afterTokens": rec.tokens,
                 },
@@ -447,14 +666,72 @@ class SessionManager:
             return False
         return bool(api_key or model.startswith("ollama/") or api_base)
 
+    async def test_llm_connection(self, override: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Probe LLM connectivity using saved settings (optionally overlaid with UI draft)."""
+        draft_settings = override.get("settings") if isinstance(override, dict) and isinstance(override.get("settings"), dict) else override
+        model_override = override.get("model") if isinstance(override, dict) and isinstance(override.get("model"), str) else None
+        model, api_key, api_base = self.settings_store.resolve_llm_config(
+            model_override,
+            settings_override=draft_settings if isinstance(draft_settings, dict) else None,
+        )
+        started = time.perf_counter()
+        if self._llm_factory is not None:
+            client = self._llm_factory(model, api_key, api_base)
+        else:
+            if not _litellm_available():
+                return {
+                    "ok": False,
+                    "model": model,
+                    "error": "Chưa cài litellm (pip install 'kinetic-agent-core[llm,server]').",
+                }
+            if not (api_key or model.startswith("ollama/") or api_base):
+                return {
+                    "ok": False,
+                    "model": model,
+                    "error": "Chưa có API Key hoặc Base URL cho provider này.",
+                }
+            from kinetic_sdk.llm import AsyncLiteLLMClient
+
+            client = AsyncLiteLLMClient(model=model, api_key=api_key, api_base=api_base, timeout=15.0)
+        try:
+            if isinstance(client, AsyncLLMClient):
+                resp = await asyncio.wait_for(
+                    client.chat([{"role": "user", "content": "Reply with OK."}], max_tokens=8),
+                    timeout=15.0,
+                )
+            else:
+                resp = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        client.chat,
+                        [{"role": "user", "content": "Reply with OK."}],
+                        None,
+                        None,
+                        max_tokens=8,
+                    ),
+                    timeout=15.0,
+                )
+            latency_ms = max(1, int((time.perf_counter() - started) * 1000))
+            return {
+                "ok": True,
+                "model": model,
+                "reply": (resp.content or "OK")[:80],
+                "latencyMs": latency_ms,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "ok": False,
+                "model": model,
+                "error": redact_secrets(f"{type(exc).__name__}: {exc}"),
+            }
+
     # --- LLM + Agent factory -------------------------------------------
 
     def _build_llm(
         self, prompt: str, mode: str, model_override: str | None
-    ) -> tuple[AsyncLLMClient | LLMClient, str, bool]:
+    ) -> tuple[AsyncLLMClient | LLMClient, str, bool, str | None, str | None]:
         model, api_key, api_base = self.settings_store.resolve_llm_config(model_override)
         if self._llm_factory is not None:
-            return self._llm_factory(model, api_key, api_base), model, False
+            return self._llm_factory(model, api_key, api_base), model, False, api_key, api_base
 
         has_credentials = bool(api_key or model.startswith("ollama/") or api_base)
         if has_credentials and _litellm_available():
@@ -464,34 +741,72 @@ class SessionManager:
                 AsyncLiteLLMClient(model=model, api_key=api_key, api_base=api_base),
                 model,
                 False,
+                api_key,
+                api_base,
             )
 
         if self.config.allow_mock_fallback:
-            return _build_demo_mock_llm(prompt, mode, self.config.workspace_root), model, True
+            return (
+                _build_demo_mock_llm(prompt, mode, self.config.workspace_root),
+                model,
+                True,
+                api_key,
+                api_base,
+            )
 
         raise RuntimeError(
             "Chưa cấu hình API Key hoặc chưa cài litellm (pip install 'kinetic-agent-core[llm,server]')."
         )
+
+    def _build_subagent_llm_factory(
+        self, *, is_demo: bool
+    ) -> Callable[[str], AsyncLLMClient | LLMClient]:
+        def _factory(sub_model: str) -> AsyncLLMClient | LLMClient:
+            m, k, b = self.settings_store.resolve_llm_config_for_model(sub_model)
+            if self._llm_factory is not None:
+                return self._llm_factory(m, k, b)
+            has_credentials = bool(k or m.startswith("ollama/") or b)
+            if not is_demo and has_credentials and _litellm_available():
+                from kinetic_sdk.llm import AsyncLiteLLMClient
+
+                return AsyncLiteLLMClient(model=m, api_key=k, api_base=b)
+            return MockLLMClient(
+                [text_response(f"[Demo Subagent `{sub_model}`] Đã hoàn tất tác vụ ủy quyền.")]
+            )
+
+        return _factory
 
     def _build_tools(
         self,
         *,
         mode: str,
         raw_bundle: dict[str, Any],
+        is_demo: bool = False,
+        memory_provider: JsonFileMemory | None = None,
+        extra_tools: list[Tool] | None = None,
     ) -> tuple[list[Tool], set[str]]:
         ws = LocalWorkspace(self.config.workspace_root)
+        secret_map = self.settings_store.get_secret_map()
+        secret_registry = SecretRegistry(
+            ([DictSecretProvider(secret_map)] if secret_map else []) + [EnvSecretProvider()]
+        )
+        runtime_env = self.settings_store.get_runtime_env()
+
         tools: list[Tool] = [
             FileTool(ws),
             GlobTool(ws),
             GrepTool(ws),
-            GitTool(workdir=ws.root_path),
+            GitTool(workdir=ws.root_path, secrets=secret_registry),
         ]
+        if memory_provider is not None:
+            tools.append(MemoryTool(memory_provider))
         if mode == "build":
             tools.append(ApplyPatchTool(ws))
             tools.append(
                 TerminalTool(
                     ws.root_path,
                     timeout_seconds=self.config.terminal_timeout_seconds,
+                    env=runtime_env or None,
                 )
             )
 
@@ -502,12 +817,21 @@ class SessionManager:
                     name=sa["name"],
                     description=sa.get("description") or f"Subagent {sa['name']}",
                     system_prompt=sa.get("prompt") or f"You are {sa['name']}.",
+                    model=str(sa.get("model") or "").strip() or None,
                 )
                 for sa in raw_bundle.get("subagents", [])
                 if sa.get("enabled", True) and sa.get("name")
             ]
             if specs:
-                tools.append(AsyncDelegateTool(subagents=specs))
+                tools.append(
+                    AsyncDelegateTool(
+                        subagents=specs,
+                        llm_factory=self._build_subagent_llm_factory(is_demo=is_demo),
+                    )
+                )
+
+        if extra_tools:
+            tools.extend(extra_tools)
 
         return tools, {t.name for t in tools}
 
@@ -525,10 +849,17 @@ class SessionManager:
             base += "\nAttached workspace files for context: " + ", ".join(files)
         return base
 
-    def _build_prompt_with_files(self, prompt: str, files: list[str]) -> str:
+    def _build_prompt_with_attachments(
+        self,
+        prompt: str,
+        files: list[str],
+        uploads: list[str],
+    ) -> tuple[str, list[tuple[str, str]]]:
+        """Return ``(composed_text, image_attachments[(media_type, base64)])``."""
         snippets: list[str] = []
+        images: list[tuple[str, str]] = []
+
         for rel in files[:6]:
-            # Skip local upload tags like "file.png (12KB)" that aren't workspace paths
             if " (" in rel and rel.endswith("KB)"):
                 continue
             try:
@@ -538,9 +869,27 @@ class SessionManager:
                     snippets.append(f"--- @{rel} ---\n{body}")
             except Exception:
                 continue
-        if not snippets:
-            return prompt
-        return prompt + "\n\nAttached file context:\n" + "\n\n".join(snippets)
+
+        for upload_id in uploads[:6]:
+            loaded = self.get_upload(upload_id)
+            if loaded is None:
+                continue
+            meta, raw_bytes = loaded
+            fname = str(meta.get("filename") or upload_id)
+            media = str(meta.get("mediaType") or "application/octet-stream")
+            if meta.get("isImage") and media in IMAGE_MEDIA_TYPES:
+                images.append((media, base64.b64encode(raw_bytes).decode("ascii")))
+            else:
+                try:
+                    decoded = raw_bytes[:12_000].decode("utf-8", errors="replace")
+                    snippets.append(f"--- uploaded: {fname} ---\n{decoded}")
+                except Exception:
+                    continue
+
+        full_text = prompt
+        if snippets:
+            full_text = prompt + "\n\nAttached file context:\n" + "\n\n".join(snippets)
+        return full_text, images
 
     # --- SSE execution stream ------------------------------------------
 
@@ -553,6 +902,7 @@ class SessionManager:
         model: str | None = None,
         policy: str | None = None,
         files: list[str] | None = None,
+        uploads: list[str] | None = None,
     ) -> AsyncIterator[str]:
         """Run one agent turn and yield Server-Sent Events (``data: {...}\\n\\n``)."""
         rec = self.get_session(session_id)
@@ -593,7 +943,9 @@ class SessionManager:
             queue.put_nowait(frame)
 
         try:
-            llm, resolved_model, is_demo = self._build_llm(prompt, effective_mode, model)
+            llm, resolved_model, is_demo, resolved_key, resolved_base = self._build_llm(
+                prompt, effective_mode, model
+            )
         except Exception as exc:
             push("agent.error", {"error": str(exc)})
             self._persist_sessions()
@@ -603,11 +955,29 @@ class SessionManager:
                     yield f"data: {json.dumps(item, ensure_ascii=False)}\n\n"
             return
 
-        tools, allowed_names = self._build_tools(mode=effective_mode, raw_bundle=raw_bundle)
+        memory_provider = self._get_memory_provider()
+        mcp_entries = raw_bundle.get("mcpServers", [])
+        secret_map = self.settings_store.get_secret_map()
+        mcp_registry, mcp_tools, mcp_scopes, mcp_reports = await asyncio.to_thread(
+            self._mcp_manager.load_tools_for_run,
+            mcp_entries if isinstance(mcp_entries, list) else [],
+            secret_map,
+        )
+        if mcp_reports:
+            push("mcp.loaded", {"servers": mcp_reports})
+
+        tools, allowed_names = self._build_tools(
+            mode=effective_mode,
+            raw_bundle=raw_bundle,
+            is_demo=is_demo,
+            memory_provider=memory_provider,
+            extra_tools=mcp_tools,
+        )
         perm_policy = WebServerPermissionPolicy(
             mode=effective_mode,
             policy=effective_policy,
             allowed_tools=allowed_names,
+            mcp_tool_scopes=mcp_scopes,
         )
 
         # Configure optional TestGateVerifier for build mode with live LLM
@@ -851,12 +1221,23 @@ class SessionManager:
 
         event_bus.subscribe("*", on_bus_event)
 
+        ctx_mgr = self._build_context_manager(
+            raw_bundle,
+            resolved_model=resolved_model,
+            api_key=resolved_key,
+            api_base=resolved_base,
+            is_demo=is_demo,
+            event_bus=event_bus,
+        )
+
         agent = AsyncAgent(
             llm=llm,
             tools=tools,
             state=rec.conversation,
             event_bus=event_bus,
             hooks=hooks,
+            context_manager=ctx_mgr,
+            memory=memory_provider,
             permission_policy=perm_policy,
             max_iterations=rec.max_iterations,
             run_budget=run_budget,
@@ -882,12 +1263,31 @@ class SessionManager:
             },
         )
 
-        full_prompt = self._build_prompt_with_files(prompt, attached)
+        full_prompt, image_attachments = self._build_prompt_with_attachments(
+            prompt, attached, list(uploads or [])
+        )
 
         async def _drive_agent() -> None:
             nonlocal assistant_added
             try:
-                final_text = await agent.run(full_prompt, stream=True)
+                if image_attachments:
+                    first_media, first_b64 = image_attachments[0]
+                    extra_imgs = [
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": media, "data": b64},
+                        }
+                        for media, b64 in image_attachments[1:]
+                    ]
+                    rec.conversation.add_user_message_with_image(
+                        full_prompt,
+                        first_b64,
+                        media_type=first_media,
+                        extra_images=extra_imgs or None,
+                    )
+                    final_text = await agent.run(None, stream=True)
+                else:
+                    final_text = await agent.run(full_prompt, stream=True)
                 if not assistant_added:
                     rec.items.append(assistant_item)
                     assistant_added = True
@@ -947,6 +1347,10 @@ class SessionManager:
                 rec.items.append(err_item)
                 push("agent.error", {"error": err_msg})
             finally:
+                try:
+                    await asyncio.to_thread(mcp_registry.close_all)
+                except Exception:  # noqa: BLE001
+                    pass
                 self._active_runs.pop(session_id, None)
                 self._persist_sessions()
                 queue.put_nowait(None)

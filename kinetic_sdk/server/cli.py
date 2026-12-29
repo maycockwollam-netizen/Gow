@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 from kinetic_sdk.server import ServerConfig, run_server
@@ -42,6 +43,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Directory for persisted settings & sessions (default: <workspace>/.gow).",
     )
     parser.add_argument(
+        "--auth-token",
+        default=os.environ.get("GOW_AUTH_TOKEN") or None,
+        help="Optional Bearer token protecting /api/* routes (or set GOW_AUTH_TOKEN).",
+    )
+    parser.add_argument(
+        "--disable-terminal",
+        action="store_true",
+        help="Disable POST /api/terminal endpoint.",
+    )
+    parser.add_argument(
+        "--cors-origin",
+        action="append",
+        dest="cors_origins",
+        default=None,
+        help="Allowed CORS origin (repeatable). Overrides default localhost origins.",
+    )
+    parser.add_argument(
         "--no-mock-fallback",
         action="store_true",
         help="Return an error instead of falling back to Demo Mode when no API key is configured.",
@@ -51,15 +69,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> None:
     args = parse_args(argv)
+    kwargs: dict[str, object] = {}
+    if args.cors_origins:
+        kwargs["cors_origins"] = tuple(args.cors_origins)
     config = ServerConfig(
         workspace_root=Path(args.workspace),
         host=args.host,
         port=args.port,
         static_dir=Path(args.static_dir) if args.static_dir else None,
         state_dir=Path(args.state_dir) if args.state_dir else None,
+        auth_token=args.auth_token,
+        allow_terminal=not args.disable_terminal,
         allow_mock_fallback=not args.no_mock_fallback,
+        **kwargs,  # type: ignore[arg-type]
     )
     print(f"Gow Web Server starting at http://{config.host}:{config.port}")
     print(f"Workspace : {config.workspace_root}")
     print(f"Web UI    : {config.static_dir or '(API-only mode)'}")
+    print(f"Auth      : {'enabled' if config.auth_token else 'disabled (local)'}")
+    print(f"Terminal  : {'enabled' if config.allow_terminal else 'disabled'}")
     run_server(config)

@@ -34,6 +34,10 @@ class ServerConfig:
         host: Bind address for ``uvicorn``.
         port: TCP port for ``uvicorn``.
         cors_origins: Allowed CORS origins (defaults to localhost dev origins).
+        auth_token: Optional bearer token protecting all ``/api/*`` endpoints
+            except ``/api/health`` and ``/api/auth/verify``.
+        allow_terminal: Whether ``POST /api/terminal`` is enabled.
+        max_upload_bytes: Maximum size allowed per uploaded file/image.
         allow_mock_fallback: When ``True`` (default) and no LLM API key is
             configured, runs a realistic local demo ``AsyncAgent`` backed by
             ``MockLLMClient`` so every UI feature (SSE, tools, approvals,
@@ -48,7 +52,15 @@ class ServerConfig:
     static_dir: Path | None = None
     host: str = "127.0.0.1"
     port: int = 8000
-    cors_origins: tuple[str, ...] = ("*",)
+    cors_origins: tuple[str, ...] = (
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "http://localhost:8080",
+        "http://127.0.0.1:8080",
+    )
+    auth_token: str | None = None
+    allow_terminal: bool = True
+    max_upload_bytes: int = 10 * 1024 * 1024
     allow_mock_fallback: bool = True
     terminal_timeout_seconds: float = 120.0
     approval_timeout_seconds: float = 300.0

@@ -131,7 +131,7 @@ DEFAULT_SETTINGS_BUNDLE: dict[str, Any] = {
             "transport": "stdio",
             "endpoint": "npx @modelcontextprotocol/server-filesystem .",
             "scope": "read_only",
-            "enabled": True,
+            "enabled": False,
         },
     ],
 }
@@ -142,11 +142,28 @@ PROVIDER_ENV_KEYS: dict[str, tuple[str, ...]] = {
     "gemini": ("GEMINI_API_KEY", "GOOGLE_API_KEY", "LLM_API_KEY"),
     "deepseek": ("DEEPSEEK_API_KEY", "LLM_API_KEY"),
     "openrouter": ("OPENROUTER_API_KEY", "LLM_API_KEY"),
-    "groq": ("GROQ_API_KEY", "LLM_API_KEY"),
+    "openhands": ("OPENHANDS_API_KEY", "LLM_API_KEY"),
+    "azure": ("AZURE_API_KEY", "AZURE_OPENAI_API_KEY", "LLM_API_KEY"),
+    "azure_ai": ("AZURE_AI_API_KEY", "AZURE_API_KEY", "LLM_API_KEY"),
+    "vertex_ai": ("VERTEXAI_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS", "LLM_API_KEY"),
+    "palm": ("PALM_API_KEY", "GOOGLE_API_KEY", "LLM_API_KEY"),
+    "sagemaker": ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "LLM_API_KEY"),
+    "bedrock": ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "LLM_API_KEY"),
     "mistral": ("MISTRAL_API_KEY", "LLM_API_KEY"),
+    "anyscale": ("ANYSCALE_API_KEY", "LLM_API_KEY"),
+    "databricks": ("DATABRICKS_API_KEY", "LLM_API_KEY"),
+    "ollama": ("OLLAMA_API_KEY", "LLM_API_KEY"),
     "perplexity": ("PERPLEXITYAI_API_KEY", "LLM_API_KEY"),
+    "friendliai": ("FRIENDLIAI_TOKEN", "FRIENDLI_TOKEN", "LLM_API_KEY"),
+    "groq": ("GROQ_API_KEY", "LLM_API_KEY"),
+    "fireworks_ai": ("FIREWORKS_AI_API_KEY", "FIREWORKS_API_KEY", "LLM_API_KEY"),
+    "cloudflare": ("CLOUDFLARE_API_KEY", "CF_API_TOKEN", "LLM_API_KEY"),
     "deepinfra": ("DEEPINFRA_API_KEY", "LLM_API_KEY"),
-    "fireworks_ai": ("FIREWORKS_AI_API_KEY", "LLM_API_KEY"),
+    "ai21": ("AI21_API_KEY", "LLM_API_KEY"),
+    "replicate": ("REPLICATE_API_TOKEN", "REPLICATE_API_KEY", "LLM_API_KEY"),
+    "voyage": ("VOYAGE_API_KEY", "LLM_API_KEY"),
+    "lemonade": ("LEMONADE_API_KEY", "LLM_API_KEY"),
+    "clarifai": ("CLARIFAI_PAT", "CLARIFAI_API_KEY", "LLM_API_KEY"),
     "moonshot": ("MOONSHOT_API_KEY", "LLM_API_KEY"),
 }
 
@@ -156,10 +173,58 @@ PROVIDER_MODEL_PREFIX: dict[str, str] = {
     "gemini": "gemini/",
     "deepseek": "deepseek/",
     "openrouter": "openrouter/",
-    "ollama": "ollama/",
-    "groq": "groq/",
+    "openhands": "openhands/",
+    "azure": "azure/",
+    "azure_ai": "azure_ai/",
+    "vertex_ai": "vertex_ai/",
+    "palm": "palm/",
+    "sagemaker": "sagemaker/",
+    "bedrock": "bedrock/",
     "mistral": "mistral/",
+    "anyscale": "anyscale/",
+    "databricks": "databricks/",
+    "ollama": "ollama/",
+    "perplexity": "perplexity/",
+    "friendliai": "friendliai/",
+    "groq": "groq/",
+    "fireworks_ai": "fireworks_ai/",
+    "cloudflare": "cloudflare/",
+    "deepinfra": "deepinfra/",
+    "ai21": "ai21/",
+    "replicate": "replicate/",
+    "voyage": "voyage/",
+    "lemonade": "lemonade/",
+    "clarifai": "clarifai/",
+    "moonshot": "moonshot/",
 }
+
+
+def _infer_provider(model_name: str, fallback: str = "openai") -> str:
+    """Infer provider key from an explicit ``provider/model`` or known model prefix."""
+    raw = (model_name or "").strip().lower()
+    if "/" in raw:
+        head = raw.split("/", 1)[0]
+        if head in PROVIDER_MODEL_PREFIX:
+            return head
+    if raw.startswith("claude-"):
+        return "anthropic"
+    if raw.startswith("gemini-"):
+        return "gemini"
+    if raw.startswith("deepseek-"):
+        return "deepseek"
+    if raw.startswith(("gpt-", "o1-", "o3-", "o4-", "chatgpt-")):
+        return "openai"
+    if raw.startswith(("mistral-", "codestral-")):
+        return "mistral"
+    if raw.startswith("moonshot-"):
+        return "moonshot"
+    if raw.startswith("sonar-"):
+        return "perplexity"
+    if raw.startswith("jamba-"):
+        return "ai21"
+    if raw.startswith("voyage-"):
+        return "voyage"
+    return fallback
 
 
 def _mask_secret(value: str) -> str:
@@ -340,12 +405,49 @@ class SettingsStore:
             self._persist()
         return self.get_public()
 
+    def get_secret_map(self) -> dict[str, str]:
+        """Return unmasked ``{name: value}`` mapping for non-empty secrets."""
+        raw = self.get_raw()
+        return {
+            str(sec["name"]): str(sec["value"])
+            for sec in raw.get("secrets", [])
+            if isinstance(sec, dict) and sec.get("name") and sec.get("value")
+        }
+
+    def get_git_env(self) -> dict[str, str]:
+        """Return git author/committer environment variables from settings."""
+        s = self.get_raw()["settings"]
+        env: dict[str, str] = {}
+        name = str(s.get("gitName") or "").strip()
+        email = str(s.get("gitEmail") or "").strip()
+        if name:
+            env["GIT_AUTHOR_NAME"] = name
+            env["GIT_COMMITTER_NAME"] = name
+        if email:
+            env["GIT_AUTHOR_EMAIL"] = email
+            env["GIT_COMMITTER_EMAIL"] = email
+        return env
+
+    def get_runtime_env(self) -> dict[str, str]:
+        """Merge stored secrets and git identity for ``TerminalTool`` execution."""
+        env = self.get_secret_map()
+        env.update(self.get_git_env())
+        return env
+
     def resolve_llm_config(
-        self, model_override: str | None = None
+        self,
+        model_override: str | None = None,
+        *,
+        settings_override: dict[str, Any] | None = None,
     ) -> tuple[str, str | None, str | None]:
         """Resolve ``(litellm_model, api_key, api_base)`` from settings & env."""
         raw = self.get_raw()
-        s = raw["settings"]
+        s = dict(raw["settings"])
+        if isinstance(settings_override, dict):
+            for k, v in settings_override.items():
+                if k in ("presetApiKey", "apiKey") and _is_masked(str(v or "")):
+                    continue
+                s[k] = v
         secret_map = {
             str(sec["name"]): str(sec["value"])
             for sec in raw.get("secrets", [])
@@ -384,3 +486,40 @@ class SettingsStore:
                     break
         api_base = os.environ.get("LLM_API_BASE") or None
         return model, api_key, api_base
+
+    def resolve_llm_config_for_model(
+        self, model_name: str
+    ) -> tuple[str, str | None, str | None]:
+        """Resolve ``(litellm_model, api_key, api_base)`` for a subagent model."""
+        raw = self.get_raw()
+        s = raw["settings"]
+        secret_map = self.get_secret_map()
+        active_provider = str(s.get("presetProvider") or "openai").strip()
+        main_model, main_key, main_base = self.resolve_llm_config()
+
+        target = (model_name or "").strip()
+        if not target:
+            return main_model, main_key, main_base
+
+        provider = _infer_provider(target, fallback=active_provider)
+        prefix = PROVIDER_MODEL_PREFIX.get(provider, "")
+        resolved_model = (
+            target if ("/" in target or not prefix or target.startswith(prefix)) else f"{prefix}{target}"
+        )
+
+        # (a) matching preset key
+        api_key: str | None = None
+        if s.get("providerMode") != "custom" and provider == active_provider:
+            api_key = str(s.get("presetApiKey") or "").strip() or None
+        # (b) provider-specific env or secrets vault
+        if not api_key:
+            for env_name in PROVIDER_ENV_KEYS.get(provider, ("LLM_API_KEY",)):
+                candidate = os.environ.get(env_name) or secret_map.get(env_name)
+                if candidate:
+                    api_key = candidate
+                    break
+        # (c) fallback to main configured credentials
+        if not api_key:
+            api_key = main_key
+        api_base = main_base if provider == active_provider or s.get("providerMode") == "custom" else None
+        return resolved_model, api_key, api_base

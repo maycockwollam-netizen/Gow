@@ -432,7 +432,25 @@ app = create_app(ServerConfig(workspace_root=Path(".")))</pre>
     </div>
   </div>
 
-  <script src="src/bundle.js?v=3" defer></script>
+  <!-- Auth Token Modal (shown when server requires --auth-token) -->
+  <div id="auth-modal" class="fixed inset-0 z-[90] hidden items-center justify-center bg-black/80 p-4">
+    <div class="w-full max-w-sm rounded-2xl border border-lineStrong bg-panel p-5 shadow-2xl space-y-4">
+      <div class="space-y-1">
+        <div class="flex items-center gap-2">
+          <span class="inline-flex h-6 w-6 items-center justify-center rounded bg-ink text-xs font-mono font-bold text-canvas">g</span>
+          <h2 class="text-sm font-semibold text-ink">Xác thực Gow Server</h2>
+        </div>
+        <p class="text-xs text-inkMuted leading-relaxed">Server đang bật bảo vệ bằng token. Nhập <code class="font-mono text-ink">GOW_AUTH_TOKEN</code> để tiếp tục.</p>
+      </div>
+      <div class="space-y-2">
+        <input id="auth-token-input" type="password" placeholder="Nhập auth token..." class="w-full rounded-lg border border-lineStrong bg-elevated px-3 py-2 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none focus:border-inkFaint" />
+        <p id="auth-error-text" class="hidden text-[11px] text-rose-400"></p>
+      </div>
+      <button id="auth-submit-btn" type="button" class="w-full rounded-lg bg-ink px-3 py-2 text-xs font-semibold text-canvas transition hover:bg-neutral-300">Đăng nhập</button>
+    </div>
+  </div>
+
+  <script src="src/bundle.js?v=4" defer></script>
 
 </body>
 </html>

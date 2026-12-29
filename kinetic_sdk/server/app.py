@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -14,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from kinetic_sdk import __version__
 from kinetic_sdk.server.config import ServerConfig
+from kinetic_sdk.server.mcp_manager import MCPManager
 from kinetic_sdk.server.session_manager import (
     LLMFactory,
     SessionManager,
@@ -45,6 +47,7 @@ class PromptEventRequest(BaseModel):
     model: str | None = None
     policy: str | None = None
     files: list[str] = Field(default_factory=list)
+    uploads: list[str] = Field(default_factory=list)
 
 
 class ApprovalRequest(BaseModel):
@@ -57,6 +60,26 @@ class TerminalRequest(BaseModel):
     timeout_seconds: float | None = None
 
 
+class AuthVerifyRequest(BaseModel):
+    token: str = ""
+
+
+class UploadRequest(BaseModel):
+    filename: str = Field(..., min_length=1)
+    contentBase64: str = Field(..., min_length=1)
+    mediaType: str = ""
+
+
+def _extract_request_token(request: Request) -> str:
+    auth_header = request.headers.get("authorization") or ""
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    x_token = request.headers.get("x-gow-token")
+    if x_token:
+        return x_token.strip()
+    return (request.cookies.get("gow_token") or "").strip()
+
+
 def create_app(
     config: ServerConfig | None = None,
     *,
@@ -67,6 +90,7 @@ def create_app(
     state_dir = cfg.state_dir or (cfg.workspace_root / ".gow")
     settings_store = SettingsStore(state_dir / "settings.json")
     sessions = SessionManager(cfg, settings_store, llm_factory=llm_factory)
+    mcp_manager = MCPManager()
 
     app = FastAPI(
         title="Gow — Kinetic Agent Web Server",
@@ -87,8 +111,18 @@ def create_app(
     app.state.config = cfg
     app.state.settings_store = settings_store
     app.state.session_manager = sessions
+    app.state.mcp_manager = mcp_manager
 
-    # --- Health & Workspace --------------------------------------------
+    def require_auth(request: Request) -> None:
+        if not cfg.auth_token:
+            return
+        supplied = _extract_request_token(request)
+        if not supplied or not hmac.compare_digest(supplied, cfg.auth_token):
+            raise HTTPException(status_code=401, detail="Authentication required")
+
+    auth_dep = [Depends(require_auth)]
+
+    # --- Health & Auth -------------------------------------------------
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
@@ -100,13 +134,25 @@ def create_app(
             "litellmInstalled": _litellm_available(),
             "llmConfigured": sessions.is_live_llm_configured(),
             "mode": "live" if sessions.is_live_llm_configured() else "demo",
+            "authRequired": bool(cfg.auth_token),
+            "terminalEnabled": cfg.allow_terminal,
         }
 
-    @app.get("/api/workspace")
+    @app.post("/api/auth/verify")
+    async def verify_auth(req: AuthVerifyRequest) -> dict[str, Any]:
+        if not cfg.auth_token:
+            return {"ok": True, "authRequired": False}
+        if not req.token or not hmac.compare_digest(req.token, cfg.auth_token):
+            raise HTTPException(status_code=401, detail="Invalid token")
+        return {"ok": True, "authRequired": True}
+
+    # --- Workspace -----------------------------------------------------
+
+    @app.get("/api/workspace", dependencies=auth_dep)
     async def workspace_info() -> dict[str, Any]:
         return await asyncio.to_thread(get_workspace_info, cfg.workspace_root)
 
-    @app.get("/api/files")
+    @app.get("/api/files", dependencies=auth_dep)
     async def files_list(
         q: str = Query(default="", description="Optional substring filter"),
         limit: int = Query(default=300, ge=1, le=2000),
@@ -116,7 +162,7 @@ def create_app(
         )
         return {"root": cfg.workspace_root.name, "files": items}
 
-    @app.get("/api/files/content")
+    @app.get("/api/files/content", dependencies=auth_dep)
     async def file_content(path: str = Query(..., min_length=1)) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(read_workspace_file, cfg.workspace_root, path)
@@ -127,29 +173,48 @@ def create_app(
         except IsADirectoryError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get("/api/diffs")
+    @app.get("/api/diffs", dependencies=auth_dep)
     async def workspace_diffs() -> dict[str, Any]:
         diffs = await asyncio.to_thread(get_git_diffs, cfg.workspace_root)
         return {"diffs": diffs}
 
-    @app.post("/api/terminal")
+    @app.post("/api/terminal", dependencies=auth_dep)
     async def terminal_exec(req: TerminalRequest) -> dict[str, Any]:
+        if not cfg.allow_terminal:
+            raise HTTPException(
+                status_code=403,
+                detail="Terminal endpoint is disabled by server configuration",
+            )
         timeout = req.timeout_seconds or cfg.terminal_timeout_seconds
+        runtime_env = settings_store.get_runtime_env()
         return await asyncio.to_thread(
             run_terminal_command,
             cfg.workspace_root,
             req.command,
             cwd=req.cwd,
             timeout_seconds=timeout,
+            env=runtime_env or None,
         )
 
-    # --- Settings ------------------------------------------------------
+    @app.post("/api/uploads", dependencies=auth_dep)
+    async def upload_file(req: UploadRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                sessions.save_upload,
+                req.filename,
+                req.contentBase64,
+                req.mediaType,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get("/api/settings")
+    # --- Settings, MCP & Memory ----------------------------------------
+
+    @app.get("/api/settings", dependencies=auth_dep)
     async def get_settings() -> dict[str, Any]:
         return settings_store.get_public()
 
-    @app.put("/api/settings")
+    @app.put("/api/settings", dependencies=auth_dep)
     async def put_settings(payload: dict[str, Any]) -> dict[str, Any]:
         updated = settings_store.update(payload)
         return {
@@ -157,39 +222,56 @@ def create_app(
             "llmConfigured": sessions.is_live_llm_configured(),
         }
 
+    @app.post("/api/settings/test-llm", dependencies=auth_dep)
+    async def test_llm(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return await sessions.test_llm_connection(payload or None)
+
+    @app.post("/api/mcp/test", dependencies=auth_dep)
+    async def test_mcp(payload: dict[str, Any]) -> dict[str, Any]:
+        secret_map = settings_store.get_secret_map()
+        return await asyncio.to_thread(mcp_manager.test_server, payload, secret_map)
+
+    @app.get("/api/memory", dependencies=auth_dep)
+    async def get_memory() -> dict[str, Any]:
+        return await asyncio.to_thread(sessions.get_memory_summary)
+
+    @app.delete("/api/memory", dependencies=auth_dep)
+    async def delete_memory() -> dict[str, Any]:
+        return await asyncio.to_thread(sessions.clear_memory)
+
     # --- Sessions & Agent SSE ------------------------------------------
 
-    @app.get("/api/sessions")
+    @app.get("/api/sessions", dependencies=auth_dep)
     async def list_sessions() -> dict[str, Any]:
         return {"sessions": sessions.list_sessions()}
 
-    @app.post("/api/sessions", status_code=201)
+    @app.post("/api/sessions", status_code=201, dependencies=auth_dep)
     async def create_session(req: CreateSessionRequest) -> dict[str, Any]:
         rec = sessions.create_session(title=req.title)
         return rec.to_dict()
 
-    @app.get("/api/sessions/{session_id}")
+    @app.get("/api/sessions/{session_id}", dependencies=auth_dep)
     async def get_session(session_id: str) -> dict[str, Any]:
         rec = sessions.get_session(session_id)
         if rec is None:
             raise HTTPException(status_code=404, detail="Session not found")
         return rec.to_dict()
 
-    @app.patch("/api/sessions/{session_id}")
+    @app.patch("/api/sessions/{session_id}", dependencies=auth_dep)
     async def update_session(session_id: str, req: UpdateSessionRequest) -> dict[str, Any]:
         rec = sessions.update_session(session_id, title=req.title, plan=req.plan)
         if rec is None:
             raise HTTPException(status_code=404, detail="Session not found")
         return rec.to_dict()
 
-    @app.delete("/api/sessions/{session_id}")
+    @app.delete("/api/sessions/{session_id}", dependencies=auth_dep)
     async def delete_session(session_id: str) -> dict[str, Any]:
         deleted = sessions.delete_session(session_id)
         if not deleted:
             raise HTTPException(status_code=404, detail="Session not found")
         return {"deleted": True, "id": session_id}
 
-    @app.post("/api/sessions/{session_id}/events")
+    @app.post("/api/sessions/{session_id}/events", dependencies=auth_dep)
     async def stream_session_events(session_id: str, req: PromptEventRequest) -> StreamingResponse:
         return StreamingResponse(
             sessions.stream_prompt(
@@ -199,6 +281,7 @@ def create_app(
                 model=req.model,
                 policy=req.policy,
                 files=req.files,
+                uploads=req.uploads,
             ),
             media_type="text/event-stream",
             headers={
@@ -208,7 +291,7 @@ def create_app(
             },
         )
 
-    @app.post("/api/sessions/{session_id}/approvals/{approval_id}")
+    @app.post("/api/sessions/{session_id}/approvals/{approval_id}", dependencies=auth_dep)
     async def resolve_approval(
         session_id: str, approval_id: str, req: ApprovalRequest
     ) -> dict[str, Any]:
@@ -217,12 +300,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="Pending approval not found")
         return {"ok": True, "approvalId": approval_id, "decision": req.decision}
 
-    @app.post("/api/sessions/{session_id}/cancel")
+    @app.post("/api/sessions/{session_id}/cancel", dependencies=auth_dep)
     async def cancel_session(session_id: str) -> dict[str, Any]:
         cancelled = sessions.cancel_run(session_id)
         return {"cancelled": cancelled, "sessionId": session_id}
 
-    @app.post("/api/sessions/{session_id}/compact")
+    @app.post("/api/sessions/{session_id}/compact", dependencies=auth_dep)
     async def compact_session(session_id: str) -> dict[str, Any]:
         updated = sessions.compact_session(session_id)
         if updated is None:

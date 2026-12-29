@@ -5,12 +5,16 @@ import { WORKSPACE_FILES } from './data/files.js';
 import { ATTACH_ICONS, INTEGRATION_ICONS } from './utils/icons.js';
 import { $, esc } from './utils/dom.js';
 import {
+  getAuthToken,
+  setAuthToken,
   fetchHealth,
+  verifyAuthToken,
   fetchWorkspace,
   fetchFiles,
   fetchFileContent,
   fetchDiffs,
   runTerminal,
+  uploadFile,
   fetchSessions,
   fetchSession,
   createSession,
@@ -21,6 +25,10 @@ import {
   resolveApproval,
   fetchSettings,
   saveSettings,
+  testLlmConnection,
+  testMcpServer,
+  fetchMemory,
+  clearMemory,
   sendPromptStream,
 } from './services/api.js';
 
@@ -115,6 +123,12 @@ import {
         leftCollapsed: false,
         selectedFile: 'kinetic_sdk/agent/loop_steps.py',
         attachedFiles: [],
+        uploadedFiles: [],
+        showAddSecret: false,
+        llmTestResult: null,
+        llmTesting: false,
+        mcpTestStatus: {},
+        memorySummary: null,
         running: false,
         pendingApproval: null,
         timers: [],
@@ -620,21 +634,26 @@ import {
 
       function renderAttachedBar() {
         const bar = $('attached-files-bar');
-        if (!state.attachedFiles.length) {
+        if (!state.attachedFiles.length && !state.uploadedFiles.length) {
           bar.classList.add('hidden');
           bar.classList.remove('flex');
           return;
         }
         bar.classList.remove('hidden');
         bar.classList.add('flex');
-        bar.innerHTML = state.attachedFiles
-          .map(
-            (f) => `<span class="inline-flex items-center gap-1 rounded-md border border-lineStrong bg-panel px-2 py-0.5 font-mono text-[10.5px] text-neutral-300">
+        const repoPills = state.attachedFiles.map(
+          (f) => `<span class="inline-flex items-center gap-1 rounded-md border border-lineStrong bg-panel px-2 py-0.5 font-mono text-[10.5px] text-neutral-300">
               @${esc(f.split('/').pop())}
               <button type="button" data-unattach="${esc(f)}" class="unattach-btn text-inkFaint hover:text-ink">×</button>
             </span>`
-          )
-          .join('');
+        );
+        const uploadPills = state.uploadedFiles.map(
+          (u) => `<span class="inline-flex items-center gap-1 rounded-md border ${u.isImage ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200' : 'border-lineStrong bg-panel text-neutral-200'} px-2 py-0.5 font-mono text-[10.5px]">
+              ${u.isImage ? 'img:' : 'file:'}${esc(u.filename || u.label)}
+              <button type="button" data-unupload="${esc(u.uploadId)}" class="unupload-btn text-inkFaint hover:text-ink">×</button>
+            </span>`
+        );
+        bar.innerHTML = [...repoPills, ...uploadPills].join('');
       }
 
       function renderComposerControls() {
@@ -972,10 +991,15 @@ import {
         }
       }
 
-      async function runBackendFlow(s, prompt, attached) {
+      async function runBackendFlow(s, prompt, attached, uploadedItems = []) {
         state.running = true;
         state.abortController = new AbortController();
-        const userItem = { id: uid('u'), kind: 'user', mode: state.mode, files: attached, text: prompt };
+        const displayFiles = [
+          ...attached,
+          ...uploadedItems.map((u) => (u.isImage ? `[img] ${u.filename || u.label}` : u.filename || u.label)),
+        ];
+        const uploadIds = uploadedItems.map((u) => u.uploadId).filter(Boolean);
+        const userItem = { id: uid('u'), kind: 'user', mode: state.mode, files: displayFiles, text: prompt };
         if (!s.items.length) s.title = prompt.slice(0, 36) + (prompt.length > 36 ? '…' : '');
         s.updatedAt = 'vừa xong';
         s.items.push(userItem);
@@ -1007,6 +1031,7 @@ import {
             model: state.model,
             policy: state.policy,
             files: attached,
+            uploads: uploadIds,
             signal: state.abortController.signal,
             onEvent: (frame) => {
               if (!frame || !frame.type) return;
@@ -1148,9 +1173,12 @@ import {
         }
 
         const attached = [...state.attachedFiles];
+        const uploadedItems = [...state.uploadedFiles];
         state.attachedFiles = [];
+        state.uploadedFiles = [];
+        renderAttachedBar();
         if (state.backendConnected) {
-          await runBackendFlow(s, prompt, attached);
+          await runBackendFlow(s, prompt, attached, uploadedItems);
           return;
         }
 
@@ -1485,10 +1513,13 @@ import {
           options: Object.entries(PROVIDER_PRESETS).map(([k, v]) => ({ value: k, label: v.label })),
           onSelect: (val) => {
             d.presetProvider = val;
+            state.settings.presetProvider = val;
             state.model = (PROVIDER_PRESETS[val] || PROVIDER_PRESETS.openai).models[0];
+            state.llmTestResult = null;
             updateSettingsDirty(true);
             renderComposerControls();
             renderSettingsBody();
+            persistSettingsBundle(true);
           }
         };
         if (key === 'presetModel') return {
@@ -1498,6 +1529,7 @@ import {
             state.model = val;
             renderComposerControls();
             renderSettingsBody();
+            persistSettingsBundle(true);
             toast(`Model: ${state.model}`);
           }
         };
@@ -1635,15 +1667,32 @@ import {
             <label class="block space-y-1.5 border-t border-line pt-4">
               <span class="font-medium text-ink">Title Generation Model</span>
               ${customSelectBtn('titleModel', d.titleModel === 'auto' ? 'Automatic (recommended)' : d.titleModel, true)}
-            </label>`;
+            </label>
+            <div class="flex flex-col gap-2 border-t border-line pt-4 sm:flex-row sm:items-center sm:justify-between">
+              <div class="text-[11px] text-inkFaint">Gửi probe ngắn với cấu hình hiện tại (kể cả draft chưa lưu).</div>
+              <button type="button" id="test-llm-btn" class="whitespace-nowrap rounded-lg border border-lineStrong bg-panel px-3 py-1.5 text-xs font-medium text-ink hover:bg-hover transition disabled:opacity-50" ${state.llmTesting ? 'disabled' : ''}>${state.llmTesting ? 'Đang kiểm tra...' : 'Test kết nối LLM'}</button>
+            </div>
+            ${state.llmTestResult ? `
+              <div class="rounded-lg border px-3 py-2 text-[11px] ${state.llmTestResult.ok ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300' : 'border-rose-500/40 bg-rose-500/10 text-rose-300'}">
+                ${state.llmTestResult.ok
+                  ? `Kết nối OK · <span class="font-mono">${esc(state.llmTestResult.model || state.model)}</span> · ${esc(String(state.llmTestResult.latencyMs || 1))}ms${state.llmTestResult.reply ? ` · "${esc(String(state.llmTestResult.reply).slice(0, 60))}"` : ''}`
+                  : `Lỗi: ${esc(state.llmTestResult.error || 'Unknown error')}`}
+              </div>` : ''}`;
         } else if (tab === 'agent') {
+          const memCount = state.memorySummary ? Number(state.memorySummary.count || 0) : null;
           html = `
-            <div class="flex items-center justify-between rounded-xl border border-line bg-panel p-3.5">
-              <div>
-                <div class="font-medium text-ink">Persistent Agent Memory</div>
-                <div class="text-[11px] text-inkMuted mt-0.5">Cho phép agent ghi nhớ và gọi lại ngữ cảnh qua các phiên làm việc.</div>
+            <div class="rounded-xl border border-line bg-panel p-3.5 space-y-2.5">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <div class="font-medium text-ink">Persistent Agent Memory</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Cho phép agent ghi nhớ và gọi lại ngữ cảnh qua các phiên làm việc (JsonFileMemory).</div>
+                </div>
+                <input type="checkbox" data-sfield="persistentMemory" ${d.persistentMemory?'checked':''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
               </div>
-              <input type="checkbox" data-sfield="persistentMemory" ${d.persistentMemory?'checked':''} class="h-4 w-4 accent-white cursor-pointer" />
+              <div class="flex items-center justify-between border-t border-line pt-2 text-[11px]">
+                <span class="text-inkFaint">${memCount === null ? 'Chưa đồng bộ memory từ backend.' : `Đang lưu ${memCount} mục ghi nhớ.`}</span>
+                <button type="button" id="clear-memory-btn" class="rounded border border-line px-2 py-0.5 text-[10.5px] text-inkMuted hover:border-rose-500/40 hover:text-rose-300 transition">Xóa memory</button>
+              </div>
             </div>
             <div class="rounded-xl border border-line bg-panel p-4 space-y-3">
               <div class="flex items-center justify-between">
@@ -1844,21 +1893,33 @@ import {
                   </div>
                 </div>` : ''}
               <div class="space-y-1.5">
-                ${state.mcpServers.map((m, i) => `
-                  <div class="flex items-start justify-between gap-2 rounded-xl border border-line bg-panel px-3 py-2.5">
-                    <div class="min-w-0 flex-1">
-                      <div class="flex flex-wrap items-center gap-1.5">
-                        <span class="font-mono text-xs font-semibold text-ink">${esc(m.name)}</span>
-                        <span class="rounded border border-line bg-elevated px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-inkMuted">${esc(m.transport || 'stdio')}</span>
+                ${state.mcpServers.map((m, i) => {
+                  const tst = state.mcpTestStatus[m.name];
+                  return `
+                  <div class="rounded-xl border border-line bg-panel px-3 py-2.5 space-y-1.5">
+                    <div class="flex items-start justify-between gap-2">
+                      <div class="min-w-0 flex-1">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="font-mono text-xs font-semibold text-ink">${esc(m.name)}</span>
+                          <span class="rounded border border-line bg-elevated px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-inkMuted">${esc(m.transport || 'stdio')}</span>
+                        </div>
+                        ${m.endpoint ? `<div class="mt-0.5 truncate font-mono text-[10px] text-inkFaint">${esc(m.endpoint)}</div>` : ''}
+                        <div class="mt-0.5 text-[10.5px] text-inkFaint">scope: ${esc(m.scope)}</div>
                       </div>
-                      ${m.endpoint ? `<div class="mt-0.5 truncate font-mono text-[10px] text-inkFaint">${esc(m.endpoint)}</div>` : ''}
-                      <div class="mt-0.5 text-[10.5px] text-inkFaint">scope: ${esc(m.scope)}</div>
+                      <div class="flex shrink-0 items-center gap-1.5">
+                        <button type="button" data-test-mcp="${i}" class="mcp-test rounded-md border border-line px-2 py-0.5 text-[10px] text-inkMuted hover:bg-hover hover:text-ink transition" ${tst && tst.testing ? 'disabled' : ''}>${tst && tst.testing ? '...' : 'Test'}</button>
+                        <button type="button" data-toggle-mcp="${i}" class="mcp-toggle rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition ${m.enabled?'border-emerald-500/40 bg-emerald-500/10 text-emerald-300':'border-line text-inkFaint hover:text-ink'}">${m.enabled?'ON':'OFF'}</button>
+                        <button type="button" data-del-mcp="${i}" class="mcp-del rounded p-1 text-inkFaint hover:text-rose-400" title="Xóa MCP server">×</button>
+                      </div>
                     </div>
-                    <div class="flex shrink-0 items-center gap-1.5">
-                      <button type="button" data-toggle-mcp="${i}" class="mcp-toggle rounded-md border px-2 py-0.5 font-mono text-[10.5px] transition ${m.enabled?'border-emerald-500/40 bg-emerald-500/10 text-emerald-300':'border-line text-inkFaint hover:text-ink'}">${m.enabled?'ON':'OFF'}</button>
-                      <button type="button" data-del-mcp="${i}" class="mcp-del rounded p-1 text-inkFaint hover:text-rose-400" title="Xóa MCP server">×</button>
-                    </div>
-                  </div>`).join('')}
+                    ${tst && !tst.testing ? `
+                      <div class="rounded border px-2 py-1 font-mono text-[10px] ${tst.ok ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' : 'border-rose-500/30 bg-rose-500/10 text-rose-300'}">
+                        ${tst.ok
+                          ? `OK · ${esc(String(tst.count || 0))} tools${Array.isArray(tst.tools) && tst.tools.length ? `: ${esc(tst.tools.slice(0, 6).join(', '))}` : ''}`
+                          : esc(tst.error || 'Lỗi kết nối MCP')}
+                      </div>` : ''}
+                  </div>`;
+                }).join('')}
               </div>
             </div>
             <div class="space-y-2 border-t border-line pt-4">
@@ -1866,6 +1927,17 @@ import {
                 <span class="font-medium text-ink">Secrets Vault (env vars)</span>
                 <button type="button" id="add-secret-btn" class="rounded border border-line bg-panel px-2 py-0.5 text-[11px] text-inkMuted hover:text-ink">+ Thêm</button>
               </div>
+              ${state.showAddSecret ? `
+                <div class="space-y-2 rounded-xl border border-lineStrong bg-panel p-3">
+                  <div class="grid gap-2 sm:grid-cols-2">
+                    <input id="new-secret-name" type="text" placeholder="TÊN_BIẾN (vd: GROQ_API_KEY)" class="rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                    <input id="new-secret-value" type="password" placeholder="Giá trị secret..." class="rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                  </div>
+                  <div class="flex justify-end gap-2">
+                    <button type="button" id="cancel-secret-btn" class="rounded-md border border-line px-2.5 py-1 text-[11px] text-inkMuted hover:text-ink">Hủy</button>
+                    <button type="button" id="confirm-secret-btn" class="rounded-md bg-ink px-2.5 py-1 text-[11px] font-semibold text-canvas hover:bg-neutral-300">Lưu Secret</button>
+                  </div>
+                </div>` : ''}
               <div class="space-y-1.5">
                 ${state.secrets.map((sec, i) => `
                   <div class="flex items-center justify-between rounded-lg border border-line bg-panel px-3 py-2 font-mono text-[11px]">
@@ -1892,6 +1964,7 @@ import {
           settingsDraft = { ...state.settings };
           updateSettingsDirty(false);
           renderSettingsBody();
+          if (state.settingsTab === 'agent') loadMemorySummary();
           m.classList.remove('hidden');
           m.classList.add('flex');
           requestAnimationFrame(() => {
@@ -2005,6 +2078,13 @@ import {
       });
 
       $('attached-files-bar').addEventListener('click', (e) => {
+        const ub = e.target.closest('.unupload-btn');
+        if (ub) {
+          const uidVal = ub.getAttribute('data-unupload');
+          state.uploadedFiles = state.uploadedFiles.filter((x) => x.uploadId !== uidVal);
+          renderAttachedBar();
+          return;
+        }
         const b = e.target.closest('.unattach-btn');
         if (!b) return;
         const p = b.getAttribute('data-unattach');
@@ -2239,17 +2319,48 @@ import {
         });
       });
 
-      function handleLocalAttach(e, label) {
+      function readFileAsDataUrl(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ''));
+          reader.onerror = () => reject(reader.error || new Error('Không đọc được file'));
+          reader.readAsDataURL(file);
+        });
+      }
+
+      async function handleLocalAttach(e, label) {
         const files = Array.from(e.target.files || []);
         if (!files.length) return;
-        files.forEach((file) => {
-          const kb = Math.max(1, Math.round(file.size / 1024));
-          const tag = `${file.name} (${kb}KB)`;
-          if (!state.attachedFiles.includes(tag)) state.attachedFiles.push(tag);
-        });
-        renderAttachedBar();
-        toast(`Đã đính kèm ${files.length} ${label}`);
         e.target.value = '';
+        let okCount = 0;
+        for (const file of files) {
+          const kb = Math.max(1, Math.round(file.size / 1024));
+          const display = `${file.name} (${kb}KB)`;
+          if (state.backendConnected) {
+            try {
+              const dataUrl = await readFileAsDataUrl(file);
+              const meta = await uploadFile({
+                filename: file.name,
+                contentBase64: dataUrl,
+                mediaType: file.type || '',
+              });
+              state.uploadedFiles.push({
+                uploadId: meta.uploadId,
+                label: display,
+                filename: meta.filename || file.name,
+                isImage: Boolean(meta.isImage),
+              });
+              okCount += 1;
+            } catch (err) {
+              toast(`Lỗi tải ${file.name}: ${err.message}`);
+            }
+          } else {
+            if (!state.attachedFiles.includes(display)) state.attachedFiles.push(display);
+            okCount += 1;
+          }
+        }
+        renderAttachedBar();
+        if (okCount > 0) toast(`Đã đính kèm ${okCount} ${label}`);
       }
       $('attach-file-input').addEventListener('change', (e) => handleLocalAttach(e, 'file'));
       $('attach-img-input').addEventListener('change', (e) => handleLocalAttach(e, 'ảnh'));
@@ -2276,12 +2387,18 @@ import {
           value: state.model,
           mono: true,
           options: pool.map((m) => ({ value: m, label: m })),
-          onSelect: (val) => { state.model = val; renderComposerControls(); toast(`Model: ${val}`); }
+          onSelect: (val) => {
+            state.model = val;
+            renderComposerControls();
+            persistSettingsBundle(true);
+            toast(`Model: ${val}`);
+          }
         });
       });
       $('policy-btn').addEventListener('click', () => {
         state.policy = state.policy === 'ask' ? 'auto' : 'ask';
         renderComposerControls();
+        persistSettingsBundle(true);
         toast(state.policy === 'ask' ? 'Safe: Ask shell' : 'Auto-allow tools');
       });
 
@@ -2417,6 +2534,7 @@ import {
         b.addEventListener('click', () => {
           state.settingsTab = b.getAttribute('data-stab');
           renderSettingsBody();
+          if (state.settingsTab === 'agent') loadMemorySummary();
         });
       });
       $('settings-body').addEventListener('input', (e) => {
@@ -2430,6 +2548,7 @@ import {
         if (e.target.getAttribute('data-sfield-model')) {
           state.model = e.target.value;
           renderComposerControls();
+          persistSettingsBundle(true);
           toast(`Model: ${state.model}`);
           return;
         }
@@ -2441,8 +2560,11 @@ import {
         if (f === 'presetProvider') {
           const firstModel = (PROVIDER_PRESETS[settingsDraft.presetProvider] || PROVIDER_PRESETS.openai).models[0];
           state.model = firstModel;
+          state.settings.presetProvider = settingsDraft.presetProvider;
+          state.llmTestResult = null;
           renderComposerControls();
           renderSettingsBody();
+          persistSettingsBundle(true);
           return;
         }
         if (f === 'condenserEnabled' || f === 'subagentsEnabled') renderSettingsBody();
@@ -2466,7 +2588,7 @@ import {
         if (e.key === 'Escape' && activePicker) closeCustomPicker();
       });
 
-      $('settings-body').addEventListener('click', (e) => {
+      $('settings-body').addEventListener('click', async (e) => {
         const pickBtn = e.target.closest('[data-open-picker]');
         if (pickBtn) {
           const cfg = getPickerConfig(pickBtn.getAttribute('data-open-picker'));
@@ -2476,8 +2598,46 @@ import {
         const pmBtn = e.target.closest('.pmode-btn');
         if (pmBtn && settingsDraft) {
           settingsDraft.providerMode = pmBtn.getAttribute('data-pmode');
+          state.llmTestResult = null;
           updateSettingsDirty(true);
           renderSettingsBody();
+          return;
+        }
+        if (e.target.closest('#test-llm-btn')) {
+          if (!state.backendConnected) {
+            toast('Chưa kết nối backend FastAPI');
+            return;
+          }
+          state.llmTesting = true;
+          state.llmTestResult = null;
+          renderSettingsBody();
+          try {
+            const res = await testLlmConnection({ model: state.model, settings: settingsDraft || state.settings });
+            state.llmTestResult = res;
+            if (res && res.ok) toast(`Kết nối LLM OK (${res.latencyMs || 1}ms)`);
+            else toast(`Test LLM thất bại`);
+          } catch (err) {
+            state.llmTestResult = { ok: false, error: err.message };
+            toast(`Lỗi test LLM: ${err.message}`);
+          } finally {
+            state.llmTesting = false;
+            renderSettingsBody();
+          }
+          return;
+        }
+        if (e.target.closest('#clear-memory-btn')) {
+          if (!state.backendConnected) {
+            toast('Chưa kết nối backend FastAPI');
+            return;
+          }
+          try {
+            await clearMemory();
+            state.memorySummary = { enabled: Boolean(state.settings.persistentMemory), count: 0, entries: [] };
+            renderSettingsBody();
+            toast('Đã xóa Persistent Memory');
+          } catch (err) {
+            toast(`Lỗi xóa memory: ${err.message}`);
+          }
           return;
         }
         const saToggle = e.target.closest('.sa-toggle');
@@ -2485,12 +2645,14 @@ import {
           const i = Number(saToggle.getAttribute('data-toggle-sa'));
           state.subagents[i].enabled = !state.subagents[i].enabled;
           renderSettingsBody();
+          persistSettingsBundle(true);
           return;
         }
         const saDel = e.target.closest('.sa-del');
         if (saDel) {
           state.subagents.splice(Number(saDel.getAttribute('data-del-sa')), 1);
           renderSettingsBody();
+          persistSettingsBundle(true);
           return;
         }
         if (e.target.closest('#open-add-sa-btn')) {
@@ -2512,6 +2674,7 @@ import {
           state.subagents.push({ name, model, description: desc, prompt, enabled: true });
           state.showAddSubagent = false;
           renderSettingsBody();
+          persistSettingsBundle(true);
           toast(`Đã thêm @${name}`);
           return;
         }
@@ -2520,6 +2683,7 @@ import {
           state.policy = pBtn.getAttribute('data-set-policy');
           renderComposerControls();
           renderSettingsBody();
+          persistSettingsBundle(true);
           toast(state.policy === 'ask' ? 'Safe: Ask shell' : 'Auto-allow tools');
           return;
         }
@@ -2543,11 +2707,20 @@ import {
           const it = state.integrations.find((x) => x.id === id);
           const tok = ($(`int-token-${id}`)?.value || '').trim();
           if (it) {
+            if (!tok) {
+              toast(`Nhập token cho ${it.name} trước nhé`);
+              return;
+            }
+            const secretName = `${id.toUpperCase()}_TOKEN`;
+            const existing = state.secrets.find((sec) => sec.name === secretName);
+            if (existing) existing.value = tok;
+            else state.secrets.push({ name: secretName, value: tok });
             it.connected = true;
-            it.detail = tok ? `Token: ${tok.slice(0, 6)}••••` : 'Đã xác thực (mock local)';
+            it.detail = `Secret: ${secretName} (${tok.slice(0, 4)}••••)`;
             state.editingIntegration = null;
             renderSettingsBody();
-            toast(`Đã liên kết ${it.name}`);
+            persistSettingsBundle(true);
+            toast(`Đã lưu token ${it.name}`);
           }
           return;
         }
@@ -2556,9 +2729,12 @@ import {
           const id = intDisc.getAttribute('data-disc-int');
           const it = state.integrations.find((x) => x.id === id);
           if (it) {
+            const secretName = `${id.toUpperCase()}_TOKEN`;
+            state.secrets = state.secrets.filter((sec) => sec.name !== secretName);
             it.connected = false;
             it.detail = '';
             renderSettingsBody();
+            persistSettingsBundle(true);
             toast(`Đã ngắt kết nối ${it.name}`);
           }
           return;
@@ -2578,16 +2754,42 @@ import {
           const endpoint = ($('new-mcp-endpoint')?.value || '').trim();
           const scope = ($('new-mcp-scope')?.value || '').trim() || 'read_only';
           if (!name) { toast('Nhập tên MCP server trước nha'); return; }
-          state.mcpServers.push({ name, transport: state.newMcpTransport, endpoint: endpoint || '(chưa nhập lệnh/URL)', scope, enabled: true });
+          state.mcpServers.push({ name, transport: state.newMcpTransport, endpoint: endpoint || '', scope, enabled: true });
           state.showAddMcp = false;
           renderSettingsBody();
+          persistSettingsBundle(true);
           toast(`Đã thêm MCP: ${name}`);
+          return;
+        }
+        const mcpTest = e.target.closest('.mcp-test');
+        if (mcpTest) {
+          if (!state.backendConnected) {
+            toast('Chưa kết nối backend FastAPI');
+            return;
+          }
+          const idx = Number(mcpTest.getAttribute('data-test-mcp'));
+          const srv = state.mcpServers[idx];
+          if (!srv) return;
+          state.mcpTestStatus[srv.name] = { testing: true };
+          renderSettingsBody();
+          try {
+            const res = await testMcpServer(srv);
+            state.mcpTestStatus[srv.name] = res;
+            if (res && res.ok) toast(`MCP ${srv.name}: ${res.count || 0} tools`);
+            else toast(`MCP ${srv.name}: lỗi kết nối`);
+          } catch (err) {
+            state.mcpTestStatus[srv.name] = { ok: false, error: err.message };
+            toast(`Lỗi test MCP: ${err.message}`);
+          }
+          renderSettingsBody();
           return;
         }
         const mcpDel = e.target.closest('.mcp-del');
         if (mcpDel) {
           const removed = state.mcpServers.splice(Number(mcpDel.getAttribute('data-del-mcp')), 1);
+          if (removed[0]) delete state.mcpTestStatus[removed[0].name];
           renderSettingsBody();
+          persistSettingsBundle(true);
           if (removed[0]) toast(`Đã xóa MCP: ${removed[0].name}`);
           return;
         }
@@ -2596,22 +2798,46 @@ import {
           const i = Number(mcpBtn.getAttribute('data-toggle-mcp'));
           state.mcpServers[i].enabled = !state.mcpServers[i].enabled;
           renderSettingsBody();
+          persistSettingsBundle(true);
           return;
         }
         const delSec = e.target.closest('.del-secret-btn');
         if (delSec) {
           state.secrets.splice(Number(delSec.getAttribute('data-del-secret')), 1);
           renderSettingsBody();
+          persistSettingsBundle(true);
           return;
         }
         if (e.target.closest('#add-secret-btn')) {
-          state.secrets.push({ name: `CUSTOM_KEY_${state.secrets.length + 1}`, value: '••••••••' });
+          state.showAddSecret = true;
           renderSettingsBody();
-          toast('Đã thêm secret mẫu');
+          setTimeout(() => $('new-secret-name')?.focus(), 20);
+          return;
+        }
+        if (e.target.closest('#cancel-secret-btn')) {
+          state.showAddSecret = false;
+          renderSettingsBody();
+          return;
+        }
+        if (e.target.closest('#confirm-secret-btn')) {
+          const name = ($('new-secret-name')?.value || '').trim().toUpperCase().replace(/[^A-Z0-9_]/g, '_');
+          const value = ($('new-secret-value')?.value || '').trim();
+          if (!name || !value) {
+            toast('Nhập đầy đủ tên biến và giá trị secret nhé');
+            return;
+          }
+          const existing = state.secrets.find((sec) => sec.name === name);
+          if (existing) existing.value = value;
+          else state.secrets.push({ name, value });
+          state.showAddSecret = false;
+          renderSettingsBody();
+          persistSettingsBundle(true);
+          toast(`Đã lưu secret ${name}`);
         }
       });
       $('settings-reset-btn').addEventListener('click', () => {
         settingsDraft = { ...state.settings };
+        state.llmTestResult = null;
         applyThemePreview(state.settings.theme);
         updateSettingsDirty(false);
         renderSettingsBody();
@@ -2640,12 +2866,77 @@ import {
         }
       });
 
+      function openAuthModal(open, errMsg = '') {
+        const modal = $('auth-modal');
+        if (!modal) return;
+        const errEl = $('auth-error-text');
+        if (errEl) {
+          if (errMsg) {
+            errEl.textContent = errMsg;
+            errEl.classList.remove('hidden');
+          } else {
+            errEl.textContent = '';
+            errEl.classList.add('hidden');
+          }
+        }
+        if (open) {
+          modal.classList.remove('hidden');
+          modal.classList.add('flex');
+          setTimeout(() => $('auth-token-input')?.focus(), 30);
+        } else {
+          modal.classList.add('hidden');
+          modal.classList.remove('flex');
+        }
+      }
+
+      async function submitAuthToken() {
+        const inp = $('auth-token-input');
+        const tok = (inp?.value || '').trim();
+        if (!tok) {
+          openAuthModal(true, 'Vui lòng nhập token.');
+          return;
+        }
+        try {
+          await verifyAuthToken(tok);
+          setAuthToken(tok);
+          if (inp) inp.value = '';
+          openAuthModal(false);
+          await hydrateFromBackend();
+          toast('Xác thực thành công');
+        } catch (err) {
+          openAuthModal(true, err.status === 401 ? 'Token không hợp lệ.' : `Lỗi xác thực: ${err.message}`);
+        }
+      }
+      $('auth-submit-btn')?.addEventListener('click', submitAuthToken);
+      $('auth-token-input')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submitAuthToken();
+        }
+      });
+
+      async function loadMemorySummary() {
+        if (!state.backendConnected) return;
+        try {
+          state.memorySummary = await fetchMemory();
+          if (state.settingsTab === 'agent' && !$('settings-modal').classList.contains('hidden')) {
+            renderSettingsBody();
+          }
+        } catch (_) {}
+      }
+
       async function hydrateFromBackend() {
         try {
           const health = await fetchHealth();
           if (!health || health.status !== 'ok') return;
           state.backendConnected = true;
           state.backendMode = health.mode || (health.llmConfigured ? 'live' : 'demo');
+
+          if (health.authRequired && !getAuthToken()) {
+            openAuthModal(true);
+            updateApiStatusCard();
+            return;
+          }
 
           const [ws, settingsRes, filesRes, diffsRes, sessionsRes] = await Promise.all([
             fetchWorkspace(),
@@ -2695,9 +2986,16 @@ import {
           }
 
           state.terminal = [];
+          openAuthModal(false);
           updateApiStatusCard();
           renderAll();
-        } catch (_) {
+        } catch (err) {
+          if (err && err.status === 401) {
+            setAuthToken('');
+            openAuthModal(true, 'Phiên xác thực hết hạn hoặc token sai.');
+            updateApiStatusCard();
+            return;
+          }
           // Offline preview fallback when opened without FastAPI server
           state.backendConnected = false;
           state.backendMode = 'offline';

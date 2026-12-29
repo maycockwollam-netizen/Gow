@@ -219,9 +219,10 @@ def run_terminal_command(
     *,
     cwd: str | None = None,
     timeout_seconds: float = 120.0,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute one shell command inside *root* using :class:`TerminalTool`."""
-    tool = TerminalTool(root, timeout_seconds=timeout_seconds)
+    tool = TerminalTool(root, timeout_seconds=timeout_seconds, env=env)
     result = tool.execute(command=command, cwd=cwd)
     metadata = result.metadata or {}
     output = result.output if isinstance(result.output, str) else str(result.output or "")
