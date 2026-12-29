@@ -74,10 +74,11 @@ def create_app(
         description="FastAPI + SSE server powering Gow (kinetic-agent-core) and gow-web-ui.",
     )
 
+    allow_creds = "*" not in cfg.cors_origins
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.cors_origins),
-        allow_credentials=True,
+        allow_credentials=allow_creds,
         allow_methods=["*"],
         allow_headers=["*"],
     )

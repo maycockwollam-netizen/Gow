@@ -48,13 +48,7 @@ class ServerConfig:
     static_dir: Path | None = None
     host: str = "127.0.0.1"
     port: int = 8000
-    cors_origins: tuple[str, ...] = (
-        "http://localhost:8000",
-        "http://127.0.0.1:8000",
-        "http://localhost:8080",
-        "http://127.0.0.1:8080",
-        "http://localhost:3000",
-    )
+    cors_origins: tuple[str, ...] = ("*",)
     allow_mock_fallback: bool = True
     terminal_timeout_seconds: float = 120.0
     approval_timeout_seconds: float = 300.0
