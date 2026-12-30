@@ -60,10 +60,13 @@ class ServerConfig:
     )
     auth_token: str | None = None
     allow_terminal: bool = True
+    extra_workspaces: tuple[Path, ...] = ()
+    allow_workspace_switch: bool = False
     max_upload_bytes: int = 10 * 1024 * 1024
     allow_mock_fallback: bool = True
     terminal_timeout_seconds: float = 120.0
     approval_timeout_seconds: float = 300.0
+    _explicit_state_dir: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.workspace_root = Path(self.workspace_root).expanduser().resolve()
@@ -71,6 +74,18 @@ class ServerConfig:
             raise ValueError(
                 f"workspace_root is not an existing directory: {self.workspace_root}"
             )
+        resolved_extra: list[Path] = []
+        for raw in self.extra_workspaces:
+            cand = Path(raw).expanduser().resolve()
+            if not cand.is_dir():
+                raise ValueError(
+                    f"extra_workspace is not an existing directory: {cand}"
+                )
+            if cand not in resolved_extra:
+                resolved_extra.append(cand)
+        self.extra_workspaces = tuple(resolved_extra)
+
+        self._explicit_state_dir = self.state_dir is not None
         if self.state_dir is None:
             self.state_dir = self.workspace_root / ".gow"
         else:
@@ -79,3 +94,32 @@ class ServerConfig:
             self.static_dir = _default_static_dir(self.workspace_root)
         else:
             self.static_dir = Path(self.static_dir).expanduser().resolve()
+
+    def list_allowed_workspaces(self) -> list[Path]:
+        """Return deduplicated list of allowed workspace directories."""
+        allowed: list[Path] = [self.workspace_root]
+        for extra in self.extra_workspaces:
+            if extra not in allowed:
+                allowed.append(extra)
+        if self.allow_workspace_switch:
+            parent = self.workspace_root.parent
+            if parent.is_dir():
+                scanned = 0
+                try:
+                    for entry in sorted(parent.iterdir()):
+                        if scanned >= 25:
+                            break
+                        if not entry.is_dir() or entry.name.startswith("."):
+                            continue
+                        if (
+                            (entry / ".git").exists()
+                            or (entry / "pyproject.toml").is_file()
+                            or (entry / "package.json").is_file()
+                        ):
+                            resolved = entry.resolve()
+                            if resolved not in allowed:
+                                allowed.append(resolved)
+                            scanned += 1
+                except OSError:
+                    pass
+        return allowed

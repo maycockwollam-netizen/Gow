@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from kinetic_sdk.server.config import ServerConfig
+from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
 from kinetic_sdk.server.runtime_manager import RuntimeManager
 from kinetic_sdk.server.session_manager import (
@@ -29,6 +30,7 @@ def create_app(
     config: ServerConfig | None = None,
     *,
     llm_factory: LLMFactory | None = None,
+    notifier: IntegrationNotifier | None = None,
 ) -> "FastAPI":
     """Build the FastAPI + SSE application (requires the ``server`` extra)."""
     try:
@@ -38,7 +40,7 @@ def create_app(
             "FastAPI is required for kinetic_sdk.server.create_app(). "
             "Install it with: pip install -e '.[server]'"
         ) from exc
-    return _create_app(config, llm_factory=llm_factory)
+    return _create_app(config, llm_factory=llm_factory, notifier=notifier)
 
 
 def run_server(config: ServerConfig | None = None, **uvicorn_kwargs: Any) -> None:
@@ -56,6 +58,7 @@ def run_server(config: ServerConfig | None = None, **uvicorn_kwargs: Any) -> Non
 
 
 __all__ = [
+    "IntegrationNotifier",
     "LLMFactory",
     "MCPManager",
     "RuntimeManager",

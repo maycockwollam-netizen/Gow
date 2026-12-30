@@ -60,6 +60,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Allowed CORS origin (repeatable). Overrides default localhost origins.",
     )
     parser.add_argument(
+        "--extra-workspace",
+        action="append",
+        dest="extra_workspaces",
+        default=[],
+        help="Additional allowed workspace directory for switching (repeatable).",
+    )
+    parser.add_argument(
+        "--allow-workspace-switch",
+        action="store_true",
+        help="Allow switching among sibling project directories beside workspace root.",
+    )
+    parser.add_argument(
         "--no-mock-fallback",
         action="store_true",
         help="Return an error instead of falling back to Demo Mode when no API key is configured.",
@@ -80,6 +92,8 @@ def main(argv: list[str] | None = None) -> None:
         state_dir=Path(args.state_dir) if args.state_dir else None,
         auth_token=args.auth_token,
         allow_terminal=not args.disable_terminal,
+        extra_workspaces=tuple(Path(p) for p in args.extra_workspaces),
+        allow_workspace_switch=bool(args.allow_workspace_switch),
         allow_mock_fallback=not args.no_mock_fallback,
         **kwargs,  # type: ignore[arg-type]
     )

@@ -170,6 +170,7 @@
                 <!-- Attach Menu Button (+) -->
                 <input id="attach-img-input" type="file" multiple class="hidden" accept="image/*" />
                 <input id="attach-file-input" type="file" multiple class="hidden" />
+                <input id="skill-zip-input" type="file" accept=".zip,application/zip" class="hidden" />
                 <button id="attach-btn" type="button" class="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-line bg-elevated text-inkMuted transition hover:bg-hover hover:text-ink" title="Đính kèm file hoặc prompt" aria-label="Đính kèm">
                   <svg class="h-3.5 w-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 5v14M5 12h14"/></svg>
                 </button>
@@ -319,6 +320,9 @@
           <div><span class="text-sky-400">GET </span> /api/diffs · <span class="text-emerald-400">POST</span> /api/git/revert · /commit</div>
           <div><span class="text-emerald-400">POST</span> /api/terminal · /api/uploads</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-rose-400">DEL</span> /api/memory · /api/audit</div>
+          <div><span class="text-sky-400">GET </span> / <span class="text-emerald-400">POST</span> / <span class="text-rose-400">DEL</span> /api/skills(/upload-zip)</div>
+          <div><span class="text-sky-400">GET </span> / <span class="text-emerald-400">POST</span> /api/workspaces(/switch)</div>
+          <div><span class="text-emerald-400">POST</span> /api/integrations/test</div>
           <div><span class="text-sky-400">GET </span> /api/sessions · <span class="text-emerald-400">POST</span> /api/sessions</div>
           <div><span class="text-emerald-400">POST</span> /api/sessions/{id}/events (SSE)</div>
           <div><span class="text-amber-400">POST</span> /api/sessions/{id}/approvals/{aid}</div>
@@ -455,7 +459,7 @@ app = create_app(ServerConfig(workspace_root=Path(".")))</pre>
     </div>
   </div>
 
-  <script src="src/bundle.js?v=5" defer></script>
+  <script src="src/bundle.js?v=6" defer></script>
 
 </body>
 </html>

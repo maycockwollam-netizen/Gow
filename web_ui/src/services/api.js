@@ -218,6 +218,41 @@ export function cleanupSessionWorktree(sessionId) {
   });
 }
 
+export function fetchSkills() {
+  return requestJson('/skills');
+}
+
+export function uploadSkillZip({ filename, contentBase64 }) {
+  return requestJson('/skills/upload-zip', {
+    method: 'POST',
+    body: JSON.stringify({ filename, contentBase64 }),
+  });
+}
+
+export function deleteSkill(name) {
+  return requestJson(`/skills/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function testIntegration({ id, token = '' }) {
+  return requestJson('/integrations/test', {
+    method: 'POST',
+    body: JSON.stringify({ id, token }),
+  });
+}
+
+export function fetchWorkspaces() {
+  return requestJson('/workspaces');
+}
+
+export function switchWorkspace(path) {
+  return requestJson('/workspaces/switch', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
+}
+
 export async function sendPromptStream({
   sessionId,
   prompt,

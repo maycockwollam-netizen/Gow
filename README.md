@@ -114,23 +114,43 @@ pip install -e ".[llm]"
 
 ## Chạy Web Server + Web UI (FastAPI + SSE)
 ```bash
-pip install -e ".[server,llm]"
+pip install -e ".[server,llm,tokens]"
 export OPENAI_API_KEY="api_key_cua_ban"   # tùy chọn (hoặc nhập trực tiếp trong Settings → LLM)
 python web_server.py --workspace . --port 8000
 # hoặc: gow-server --workspace . --port 8000
 ```
-Mở `http://127.0.0.1:8000` để dùng giao diện **gow-web-ui** (Chat streaming SSE, Allow/Deny shell approval, File browser, Git Diff, Terminal thật, Tasks, Subagents, Settings lưu tại `.gow/settings.json`). Nếu chưa cấu hình API key, server tự chạy **Demo Mode** để thử toàn bộ luồng.
 
-## Chạy thử bot Telegram mẫu
+Tùy chọn bảo mật & multi-workspace khi triển khai LAN/VPS:
 ```bash
-export TELEGRAM_BOT_TOKEN="token_tu_botfather"
-export ALLOWED_USER_ID="123456789"
-export LLM_MODEL="gpt-4o-mini"
-export LLM_API_KEY="api_key_cua_ban"
+gow-server --host 0.0.0.0 --port 8000 --workspace /path/to/repo \
+  --auth-token "chuoi-bi-mat" \
+  --disable-terminal \
+  --extra-workspace /path/to/other-repo \
+  --allow-workspace-switch
+```
+
+Hoặc chạy bằng Docker Compose:
+```bash
+GOW_WORKSPACE=/path/to/repo GOW_AUTH_TOKEN="chuoi-bi-mat" docker compose up -d --build
+```
+
+Tính năng tích hợp sẵn trên **gow-web-ui** (lưu tại `.gow/`):
+- **28 nhà cung cấp LLM** (preset + custom OpenAI-compatible), tự nhận provider theo model cho subagent và nút **Test kết nối LLM**.
+- **Bảo mật & kiểm soát**: Bearer `--auth-token` / `GOW_AUTH_TOKEN`, `--disable-terminal`, Security Analyzer (`llm_risk` / `strict` / `none`) với badge rủi ro trên approval card, và `JSONLAuditLogger` xem/xóa trực tiếp ở tab **Events → Audit**.
+- **MCP & Skills**: kết nối MCP (`stdio`/`sse`/`http`, phân quyền theo scope), quản lý **Agent Skills** (`SKILL.md` + quét an toàn khi import `.zip`), và `WebFetchTool` chống SSRF.
+- **Memory, Condenser & Multimodal**: `JsonFileMemory` bền vững (`GET/DELETE /api/memory`), tóm tắt/nén context thật (`/compact`), đính kèm file & ảnh qua `/api/uploads`.
+- **Runtime & Git**: hỗ trợ `local`, git `worktree` cách ly (Merge / Xóa WT), và `docker` sandbox (`dockerImage`), kèm trình sửa file inline, **Revert** & **Commit** nhanh.
+- **Subagents & Integrations**: thẻ subagent realtime (`delegate` + `delegate_batch`), tự động đặt tiêu đề phiên (`titleModel`), kiểm tra kết nối & gửi thông báo Slack/Discord/Telegram, chuyển đổi song ngữ `vi`/`en`.
+
+## Chạy bot Telegram (đồng bộ `.gow/settings.json`)
+```bash
+export GOW_WORKSPACE="."                   # tự đọc model, API key, subagent và TELEGRAM_TOKEN từ .gow/settings.json
+export ALLOWED_USER_ID="123456789"         # bắt buộc (fail-closed)
+export TELEGRAM_BOT_TOKEN="token_bot"      # tùy chọn nếu đã lưu trong Secrets Vault
 python bot_telegram.py
 ```
 
-Muốn thêm/sửa subagent thì chỉnh list `SUBAGENTS` trong `bot_telegram.py` (mỗi con là một `SubagentSpec`).
+Bot hỗ trợ `/start`, `/status`, `/reset`, `FileTool`, `GlobTool`, `GrepTool`, `GitTool`, `WebFetchTool`, `MemoryTool`, và `DelegateTool` (đã `.bind(agent)` đầy đủ).
 
 ## Cấu hình classifier FLASH/MAX (tùy chọn)
 

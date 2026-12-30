@@ -1064,3 +1064,242 @@ def test_auto_title_generation_event(tmp_path: Path) -> None:
     assert sess.title == "Fix retry loop"
 
 
+def test_subagent_live_delegation_bind_and_events(tmp_path: Path) -> None:
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    store = SettingsStore(cfg.state_dir / "settings.json")  # type: ignore[operator]
+
+    call_idx = 0
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return MockLLMClient(
+                [
+                    tool_response(
+                        call_id="c_del",
+                        name="delegate",
+                        arguments={"subagent_name": "researcher", "task_prompt": "Summarize repo"},
+                    ),
+                    text_response("All done"),
+                ]
+            )
+        return MockLLMClient([text_response("Repo summary ready")])
+
+    mgr = SessionManager(cfg, store, llm_factory=factory)
+    sess = mgr.create_session("Delegation")
+
+    async def exercise() -> list[dict[str, Any]]:
+        frames: list[dict[str, Any]] = []
+        async for chunk in mgr.stream_prompt(
+            sess.id, prompt="delegate task", mode="build", policy="auto"
+        ):
+            frames.extend(_parse_sse_frames(chunk.encode("utf-8")))
+        return frames
+
+    frames = asyncio.run(exercise())
+    types = [f["type"] for f in frames]
+    assert "subagent.spawned" in types
+    assert "subagent.finished" in types
+    assert any(it["kind"] == "subagent" and it["status"] == "done" for it in sess.items)
+
+
+def test_skills_zip_upload_vetting_and_crud(tmp_path: Path) -> None:
+    import base64
+    import io
+    import zipfile
+
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    app = create_app(cfg)
+
+    def _make_zip(member: str, content: str) -> str:
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(member, content)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    good_b64 = _make_zip(
+        "code-helper/SKILL.md",
+        "---\nname: code-helper\ndescription: Helps review code\n---\nReview checklist.\n",
+    )
+    bad_b64 = _make_zip(
+        "bad-skill/SKILL.md",
+        "---\nname: bad-skill\ndescription: Bad\n---\nHidden \u200b instruction\n",
+    )
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/skills/upload-zip",
+            json_body={"filename": "code-helper.zip", "contentBase64": good_b64},
+        )
+        assert st == 200, body.decode("utf-8", errors="replace")
+
+        st, _, body = await _asgi_request(app, "GET", "/api/skills")
+        assert st == 200
+        names = [s.get("name") for s in json.loads(body)["skills"]]
+        assert "code-helper" in names
+
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/skills/upload-zip",
+            json_body={"filename": "bad-skill.zip", "contentBase64": bad_b64},
+        )
+        assert st == 400
+
+        st, _, body = await _asgi_request(app, "DELETE", "/api/skills/code-helper")
+        assert st == 200
+
+        st, _, body = await _asgi_request(app, "GET", "/api/skills")
+        assert st == 200
+        assert "code-helper" not in [s.get("name") for s in json.loads(body)["skills"]]
+
+    asyncio.run(exercise())
+
+
+def test_integrations_notifier_test_and_dispatch(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import IntegrationNotifier, create_app
+
+    _init_git_repo(tmp_path)
+    recorded: list[tuple[str, str, bytes | None]] = []
+
+    def fake_transport(req: Any, _timeout: float) -> tuple[int, bytes]:
+        url = req.full_url
+        recorded.append((req.get_method(), url, req.data))
+        if url == "https://api.github.com/user":
+            return 200, json.dumps({"login": "octocat"}).encode("utf-8")
+        if url.startswith("https://discord.com/api/webhooks/1/abc"):
+            if req.get_method() == "GET":
+                return 200, json.dumps({"name": "alerts"}).encode("utf-8")
+            return 204, b""
+        if url == "https://api.telegram.org/bot123:ABC/getMe":
+            return 200, json.dumps({"ok": True, "result": {"username": "gow_bot"}}).encode("utf-8")
+        if url.startswith("https://hooks.slack.com/"):
+            return 200, b"ok"
+        return 404, b"{}"
+
+    notifier = IntegrationNotifier(transport=fake_transport)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    app = create_app(cfg, notifier=notifier)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/integrations/test", json_body={"id": "github", "token": "ghp_test"}
+        )
+        assert st == 200
+        data = json.loads(body)
+        assert data["ok"] is True and "octocat" in data["detail"]
+
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/integrations/test",
+            json_body={"id": "discord", "token": "https://discord.com/api/webhooks/1/abc"},
+        )
+        assert st == 200
+        data = json.loads(body)
+        assert data["ok"] is True and "alerts" in data["detail"]
+
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/integrations/test", json_body={"id": "telegram", "token": "123:ABC@999"}
+        )
+        assert st == 200
+        data = json.loads(body)
+        assert data["ok"] is True and "gow_bot" in data["detail"]
+
+    asyncio.run(exercise())
+
+    secret_val = "sk-12345678901234567890"
+    results = notifier.notify_event(
+        "agent.done",
+        f"finished {secret_val}",
+        [{"id": "slack", "connected": True}, {"id": "discord", "connected": True}],
+        {
+            "SLACK_TOKEN": "https://hooks.slack.com/services/T/B/X",
+            "DISCORD_TOKEN": "https://discord.com/api/webhooks/1/abc",
+        },
+    )
+    assert all(r["sent"] is True for r in results)
+    posted_slack = [p for m, u, p in recorded if m == "POST" and "hooks.slack.com" in u]
+    posted_discord = [p for m, u, p in recorded if m == "POST" and "discord.com" in u]
+    assert posted_slack and posted_discord
+    assert secret_val.encode("utf-8") not in (posted_slack[0] or b"")
+    assert secret_val.encode("utf-8") not in (posted_discord[0] or b"")
+
+
+def test_multi_workspace_list_and_confined_switch(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    _init_git_repo(ws_a)
+    _init_git_repo(ws_b)
+    (ws_a / "only_a.py").write_text("A = 1\n", encoding="utf-8")
+    (ws_b / "only_b.py").write_text("B = 2\n", encoding="utf-8")
+
+    cfg = ServerConfig(workspace_root=ws_a, extra_workspaces=(ws_b,), static_dir=ws_a)
+    app = create_app(cfg)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(app, "GET", "/api/workspaces")
+        assert st == 200
+        paths = {Path(w["path"]).resolve() for w in json.loads(body)["workspaces"]}
+        assert ws_a.resolve() in paths and ws_b.resolve() in paths
+
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/workspaces/switch", json_body={"path": str(ws_b)}
+        )
+        assert st == 200, body.decode("utf-8", errors="replace")
+
+        st, _, body = await _asgi_request(app, "GET", "/api/files")
+        assert st == 200
+        file_paths = json.dumps(json.loads(body))
+        assert "only_b.py" in file_paths
+
+        st, _, _ = await _asgi_request(
+            app, "POST", "/api/workspaces/switch", json_body={"path": "/etc"}
+        )
+        assert st == 403
+
+    asyncio.run(exercise())
+
+
+def test_bot_telegram_import_safe_and_delegate_bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import bot_telegram
+    from kinetic_sdk import ConversationState
+
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("ALLOWED_USER_ID", raising=False)
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    monkeypatch.delenv("LLM_API_KEY", raising=False)
+    monkeypatch.delenv("LLM_API_BASE", raising=False)
+
+    assert bot_telegram.split_message("abcdef", limit=2) == ["ab", "cd", "ef"]
+
+    store = SettingsStore(tmp_path / ".gow" / "settings.json")
+    store.update(
+        {
+            "model": "gpt-4o-mini",
+            "secrets": [{"name": "TELEGRAM_TOKEN", "value": "123:ABC@999"}],
+        }
+    )
+
+    cfg = bot_telegram.resolve_bot_config(tmp_path)
+    assert cfg.telegram_token == "123:ABC"
+    assert cfg.model == "gpt-4o-mini"
+
+    agent = bot_telegram.build_agent(
+        ConversationState(), cfg, llm=MockLLMClient([text_response("ok")])
+    )
+    assert agent._tools["delegate"]._parent is agent  # type: ignore[attr-defined]

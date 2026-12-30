@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from kinetic_sdk import __version__
 from kinetic_sdk.server.config import ServerConfig
+from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
 from kinetic_sdk.server.session_manager import (
     LLMFactory,
@@ -91,6 +92,20 @@ class WorktreeMergeRequest(BaseModel):
     deleteAfter: bool = False
 
 
+class SkillZipUploadRequest(BaseModel):
+    filename: str = Field(..., min_length=1)
+    contentBase64: str = Field(..., min_length=1)
+
+
+class IntegrationTestRequest(BaseModel):
+    id: str = Field(..., min_length=1)
+    token: str = ""
+
+
+class WorkspaceSwitchRequest(BaseModel):
+    path: str = Field(..., min_length=1)
+
+
 def _extract_request_token(request: Request) -> str:
     auth_header = request.headers.get("authorization") or ""
     if auth_header.lower().startswith("bearer "):
@@ -105,12 +120,18 @@ def create_app(
     config: ServerConfig | None = None,
     *,
     llm_factory: LLMFactory | None = None,
+    notifier: IntegrationNotifier | None = None,
 ) -> FastAPI:
     """Create and configure the Gow FastAPI + SSE web application."""
     cfg = config or ServerConfig()
     state_dir = cfg.state_dir or (cfg.workspace_root / ".gow")
     settings_store = SettingsStore(state_dir / "settings.json")
-    sessions = SessionManager(cfg, settings_store, llm_factory=llm_factory)
+    sessions = SessionManager(
+        cfg,
+        settings_store,
+        llm_factory=llm_factory,
+        notifier=notifier,
+    )
     mcp_manager = MCPManager()
 
     app = FastAPI(
@@ -147,11 +168,12 @@ def create_app(
 
     @app.get("/api/health")
     async def health() -> dict[str, Any]:
+        ws_root = sessions.config.workspace_root
         return {
             "status": "ok",
             "version": __version__,
-            "workspace": str(cfg.workspace_root),
-            "project": cfg.workspace_root.name,
+            "workspace": str(ws_root),
+            "project": ws_root.name,
             "litellmInstalled": _litellm_available(),
             "llmConfigured": sessions.is_live_llm_configured(),
             "mode": "live" if sessions.is_live_llm_configured() else "demo",
@@ -169,24 +191,48 @@ def create_app(
 
     # --- Workspace -----------------------------------------------------
 
+    @app.get("/api/workspaces", dependencies=auth_dep)
+    async def list_workspaces() -> dict[str, Any]:
+        active = sessions.config.workspace_root
+        allowed = sessions.config.list_allowed_workspaces()
+        return {
+            "active": str(active),
+            "workspaces": [
+                {"name": p.name, "path": str(p), "active": p == active}
+                for p in allowed
+            ],
+        }
+
+    @app.post("/api/workspaces/switch", dependencies=auth_dep)
+    async def switch_workspace_route(req: WorkspaceSwitchRequest) -> dict[str, Any]:
+        try:
+            info = await asyncio.to_thread(sessions.switch_workspace, req.path)
+            app.state.settings_store = sessions.settings_store
+            return info
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/workspace", dependencies=auth_dep)
     async def workspace_info() -> dict[str, Any]:
-        return await asyncio.to_thread(get_workspace_info, cfg.workspace_root)
+        return await asyncio.to_thread(get_workspace_info, sessions.config.workspace_root)
 
     @app.get("/api/files", dependencies=auth_dep)
     async def files_list(
         q: str = Query(default="", description="Optional substring filter"),
         limit: int = Query(default=300, ge=1, le=2000),
     ) -> dict[str, Any]:
+        ws_root = sessions.config.workspace_root
         items = await asyncio.to_thread(
-            list_workspace_files, cfg.workspace_root, query=q, limit=limit
+            list_workspace_files, ws_root, query=q, limit=limit
         )
-        return {"root": cfg.workspace_root.name, "files": items}
+        return {"root": ws_root.name, "files": items}
 
     @app.get("/api/files/content", dependencies=auth_dep)
     async def file_content(path: str = Query(..., min_length=1)) -> dict[str, Any]:
         try:
-            return await asyncio.to_thread(read_workspace_file, cfg.workspace_root, path)
+            return await asyncio.to_thread(read_workspace_file, sessions.config.workspace_root, path)
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -198,7 +244,7 @@ def create_app(
     async def save_file(req: WriteFileRequest) -> dict[str, Any]:
         try:
             return await asyncio.to_thread(
-                write_workspace_file, cfg.workspace_root, req.path, req.content
+                write_workspace_file, sessions.config.workspace_root, req.path, req.content
             )
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -207,13 +253,15 @@ def create_app(
 
     @app.get("/api/diffs", dependencies=auth_dep)
     async def workspace_diffs() -> dict[str, Any]:
-        diffs = await asyncio.to_thread(get_git_diffs, cfg.workspace_root)
+        diffs = await asyncio.to_thread(get_git_diffs, sessions.config.workspace_root)
         return {"diffs": diffs}
 
     @app.post("/api/git/revert", dependencies=auth_dep)
     async def git_revert(req: GitRevertRequest) -> dict[str, Any]:
         try:
-            return await asyncio.to_thread(revert_workspace_file, cfg.workspace_root, req.path)
+            return await asyncio.to_thread(
+                revert_workspace_file, sessions.config.workspace_root, req.path
+            )
         except PathTraversalError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -223,11 +271,11 @@ def create_app(
 
     @app.post("/api/git/commit", dependencies=auth_dep)
     async def git_commit(req: GitCommitRequest) -> dict[str, Any]:
-        git_env = settings_store.get_git_env()
+        git_env = sessions.settings_store.get_git_env()
         try:
             return await asyncio.to_thread(
                 commit_workspace_changes,
-                cfg.workspace_root,
+                sessions.config.workspace_root,
                 req.message,
                 files=req.files,
                 env=git_env or None,
@@ -245,10 +293,10 @@ def create_app(
                 detail="Terminal endpoint is disabled by server configuration",
             )
         timeout = req.timeout_seconds or cfg.terminal_timeout_seconds
-        runtime_env = settings_store.get_runtime_env()
+        runtime_env = sessions.settings_store.get_runtime_env()
         return await asyncio.to_thread(
             run_terminal_command,
-            cfg.workspace_root,
+            sessions.config.workspace_root,
             req.command,
             cwd=req.cwd,
             timeout_seconds=timeout,
@@ -267,15 +315,15 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # --- Settings, MCP & Memory ----------------------------------------
+    # --- Settings, MCP, Skills, Integrations, Memory & Audit -----------
 
     @app.get("/api/settings", dependencies=auth_dep)
     async def get_settings() -> dict[str, Any]:
-        return settings_store.get_public()
+        return sessions.settings_store.get_public()
 
     @app.put("/api/settings", dependencies=auth_dep)
     async def put_settings(payload: dict[str, Any]) -> dict[str, Any]:
-        updated = settings_store.update(payload)
+        updated = sessions.settings_store.update(payload)
         return {
             **updated,
             "llmConfigured": sessions.is_live_llm_configured(),
@@ -287,8 +335,35 @@ def create_app(
 
     @app.post("/api/mcp/test", dependencies=auth_dep)
     async def test_mcp(payload: dict[str, Any]) -> dict[str, Any]:
-        secret_map = settings_store.get_secret_map()
+        secret_map = sessions.settings_store.get_secret_map()
         return await asyncio.to_thread(mcp_manager.test_server, payload, secret_map)
+
+    @app.post("/api/integrations/test", dependencies=auth_dep)
+    async def test_integration(req: IntegrationTestRequest) -> dict[str, Any]:
+        tok = req.token.strip() or sessions.settings_store.get_secret_map().get(
+            f"{req.id.strip().upper()}_TOKEN", ""
+        )
+        return await asyncio.to_thread(sessions._notifier.test_integration, req.id, tok)
+
+    @app.get("/api/skills", dependencies=auth_dep)
+    async def get_skills() -> dict[str, Any]:
+        return {"skills": await asyncio.to_thread(sessions.list_skills)}
+
+    @app.post("/api/skills/upload-zip", dependencies=auth_dep)
+    async def upload_skill_zip(req: SkillZipUploadRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                sessions.install_skill_zip, req.filename, req.contentBase64
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/skills/{skill_name}", dependencies=auth_dep)
+    async def remove_skill(skill_name: str) -> dict[str, Any]:
+        deleted = await asyncio.to_thread(sessions.delete_skill, skill_name)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="Skill not found or not removable")
+        return {"deleted": True, "name": skill_name}
 
     @app.get("/api/memory", dependencies=auth_dep)
     async def get_memory() -> dict[str, Any]:

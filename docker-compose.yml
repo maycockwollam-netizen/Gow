@@ -1,0 +1,13 @@
+services:
+  gow:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - "${GOW_WORKSPACE:-.}:/workspace"
+    environment:
+      - GOW_AUTH_TOKEN=${GOW_AUTH_TOKEN:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+    restart: unless-stopped

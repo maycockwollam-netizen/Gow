@@ -352,6 +352,41 @@ function cleanupSessionWorktree(sessionId) {
   });
 }
 
+function fetchSkills() {
+  return requestJson('/skills');
+}
+
+function uploadSkillZip({ filename, contentBase64 }) {
+  return requestJson('/skills/upload-zip', {
+    method: 'POST',
+    body: JSON.stringify({ filename, contentBase64 }),
+  });
+}
+
+function deleteSkill(name) {
+  return requestJson(`/skills/${encodeURIComponent(name)}`, {
+    method: 'DELETE',
+  });
+}
+
+function testIntegration({ id, token = '' }) {
+  return requestJson('/integrations/test', {
+    method: 'POST',
+    body: JSON.stringify({ id, token }),
+  });
+}
+
+function fetchWorkspaces() {
+  return requestJson('/workspaces');
+}
+
+function switchWorkspace(path) {
+  return requestJson('/workspaces/switch', {
+    method: 'POST',
+    body: JSON.stringify({ path }),
+  });
+}
+
 async function sendPromptStream({
   sessionId,
   prompt,
@@ -510,6 +545,10 @@ async function sendPromptStream({
         editingFileContent: '',
         eventsViewMode: 'sse',
         auditEntries: [],
+        skills: [],
+        skillError: '',
+        integrationTestStatus: {},
+        workspaces: [],
         running: false,
         pendingApproval: null,
         timers: [],
@@ -1590,6 +1629,23 @@ async function sendPromptStream({
                 if (typeof p.cost === 'number') s.cost = p.cost;
               } else if (evType === 'agent.plan_created' && Array.isArray(p.plan)) {
                 s.plan = p.plan;
+              } else if (evType === 'subagent.spawned' && p.id) {
+                if (!s.items.some((x) => x.id === p.id)) {
+                  s.items.push({
+                    id: p.id,
+                    kind: 'subagent',
+                    name: p.name || 'subagent',
+                    task: p.task || '',
+                    status: p.status || 'running',
+                    steps: Array.isArray(p.steps) ? p.steps : [],
+                  });
+                }
+              } else if (evType === 'subagent.finished' && p.id) {
+                const target = s.items.find((x) => x.id === p.id);
+                if (target) {
+                  target.status = p.status || 'done';
+                  if (Array.isArray(p.steps)) target.steps = p.steps;
+                }
               } else if (evType === 'verification.completed') {
                 if (p.gateStatus) s.gateStatus = p.gateStatus;
                 if (p.item && !s.items.some((x) => x.id === p.item.id)) s.items.push(p.item);
@@ -1902,6 +1958,30 @@ async function sendPromptStream({
         document.body.style.background = map[theme] || '#0b0b0b';
       }
 
+      function applyLanguage(lang) {
+        const isEn = lang === 'en';
+        document.documentElement.lang = isEn ? 'en' : 'vi';
+        if ($('chat-input')) {
+          $('chat-input').placeholder = isEn ? 'Ask Gow to build, fix, or review...' : 'Giao việc cho Gow...';
+        }
+        if ($('session-search')) {
+          $('session-search').placeholder = isEn ? 'Search sessions...' : 'Tìm session...';
+        }
+        if ($('new-task-input')) {
+          $('new-task-input').placeholder = isEn ? 'Add a new task...' : 'Thêm task mới...';
+        }
+        if ($('settings-reset-btn')) {
+          $('settings-reset-btn').textContent = isEn ? 'Reset' : 'Hoàn tác';
+        }
+        if ($('settings-save-btn')) {
+          $('settings-save-btn').textContent = isEn ? 'Save Changes' : 'Lưu thay đổi';
+        }
+        const openSettingsLabel = document.querySelector('#open-settings-btn span');
+        if (openSettingsLabel) {
+          openSettingsLabel.textContent = isEn ? 'Settings & MCP' : 'Cài đặt & MCP';
+        }
+      }
+
       function updateSettingsDirty(dirty) {
         state.settingsDirty = dirty;
         $('settings-save-btn').disabled = !dirty;
@@ -1990,7 +2070,7 @@ async function sendPromptStream({
             { value: 'vi', label: 'Tiếng Việt' },
             { value: 'en', label: 'English' },
           ],
-          onSelect: (val) => { d.language = val; updateSettingsDirty(true); renderSettingsBody(); }
+          onSelect: (val) => { d.language = val; applyLanguage(val); updateSettingsDirty(true); renderSettingsBody(); }
         };
         if (key === 'presetProvider') return {
           title: 'Nhà cung cấp LLM (28)', value: d.presetProvider, mono: false,
@@ -2241,6 +2321,31 @@ async function sendPromptStream({
                   </div>` : `
                   <button type="button" id="open-add-sa-btn" class="w-full rounded-lg border border-dashed border-lineStrong py-1.5 text-xs text-inkMuted hover:bg-hover hover:text-ink transition">+ Thêm Subagent</button>`}
               </div>` : ''}
+            </div>
+            <div class="rounded-xl border border-line bg-panel p-4 space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <div class="font-medium text-ink">Agent Skills (SKILL.md + Zip Vetting)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Tự quét an toàn trước khi nạp skill từ file .zip hoặc thư mục skills/.</div>
+                </div>
+                <button type="button" id="import-skill-zip-btn" class="whitespace-nowrap rounded-lg border border-lineStrong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-hover transition">+ Import .zip</button>
+              </div>
+              ${state.skillError ? `<div class="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">${esc(state.skillError)}</div>` : ''}
+              <div class="space-y-1.5">
+                ${state.skills.length
+                  ? state.skills.map((sk) => `
+                    <div class="flex items-start justify-between gap-2 rounded-lg border border-line bg-elevated p-2.5">
+                      <div class="min-w-0 flex-1">
+                        <div class="flex flex-wrap items-center gap-1.5">
+                          <span class="font-mono text-xs font-semibold text-ink">${esc(sk.name)}</span>
+                          <span class="rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[9.5px] uppercase text-inkMuted">${esc(sk.source || 'local')}</span>
+                        </div>
+                        <p class="mt-0.5 text-[11px] leading-snug text-inkMuted">${esc(sk.description || '')}</p>
+                      </div>
+                      ${sk.removable ? `<button type="button" data-del-skill="${esc(sk.name)}" class="del-skill-btn shrink-0 rounded p-1 text-inkFaint hover:text-rose-400" title="Xóa skill">×</button>` : ''}
+                    </div>`).join('')
+                  : '<div class="rounded-lg border border-dashed border-line px-3 py-2.5 text-center text-[11px] text-inkFaint">Chưa có skill nào. Nhấn "+ Import .zip" để thêm.</div>'}
+              </div>
             </div>`;
         } else if (tab === 'verify') {
           html = `
@@ -2326,6 +2431,7 @@ async function sendPromptStream({
             <div class="space-y-2.5">
               ${state.integrations.map((it) => {
                 const isEditing = state.editingIntegration === it.id;
+                const itst = state.integrationTestStatus[it.id];
                 return `
                   <div class="rounded-xl border ${it.connected ? 'border-emerald-500/30' : 'border-line'} bg-panel p-3.5 space-y-2.5">
                     <div class="flex items-start justify-between gap-3">
@@ -2344,13 +2450,19 @@ async function sendPromptStream({
                       </div>
                       <div class="flex shrink-0 items-center gap-1.5">
                         ${it.connected
-                          ? `<button type="button" data-disc-int="${it.id}" class="int-disc-btn whitespace-nowrap rounded-lg border border-line px-2.5 py-1 text-[11px] text-inkMuted hover:border-rose-500/40 hover:text-rose-300 transition">Ngắt</button>`
+                          ? `<button type="button" data-test-int="${it.id}" class="int-test-btn whitespace-nowrap rounded-lg border border-line px-2 py-1 text-[11px] text-inkMuted hover:bg-hover hover:text-ink transition" ${itst && itst.testing ? 'disabled' : ''}>${itst && itst.testing ? '...' : 'Test'}</button>
+                             <button type="button" data-disc-int="${it.id}" class="int-disc-btn whitespace-nowrap rounded-lg border border-line px-2.5 py-1 text-[11px] text-inkMuted hover:border-rose-500/40 hover:text-rose-300 transition">Ngắt</button>`
                           : `<button type="button" data-edit-int="${it.id}" class="int-edit-btn whitespace-nowrap rounded-lg border border-lineStrong bg-elevated px-2.5 py-1 text-[11px] font-medium text-ink hover:bg-hover transition">${isEditing ? 'Đóng' : 'Liên kết'}</button>`}
                       </div>
                     </div>
+                    ${itst && !itst.testing ? `
+                      <div class="rounded border px-2 py-1 font-mono text-[10px] ${itst.ok ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300' : 'border-rose-500/30 bg-rose-500/10 text-rose-300'}">
+                        ${itst.ok ? `OK · ${esc(itst.detail || 'Connected')}` : esc(itst.error || 'Connection test failed')}
+                      </div>` : ''}
                     ${isEditing ? `
                       <div class="flex flex-col gap-2 border-t border-line pt-2.5 sm:flex-row">
                         <input id="int-token-${it.id}" type="password" placeholder="${esc(it.placeholder)}" class="flex-1 rounded-lg border border-lineStrong bg-elevated px-3 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                        <button type="button" data-test-int="${it.id}" class="int-test-btn whitespace-nowrap rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 text-xs text-inkMuted hover:text-ink transition" ${itst && itst.testing ? 'disabled' : ''}>Test</button>
                         <button type="button" data-save-int="${it.id}" class="int-save-btn whitespace-nowrap rounded-lg bg-ink px-3 py-1.5 text-xs font-semibold text-canvas hover:bg-neutral-300 transition">Lưu &amp; Kết nối</button>
                       </div>` : ''}
                   </div>`;
@@ -2777,10 +2889,43 @@ async function sendPromptStream({
       });
 
       // Left rail controls
-      $('project-select').addEventListener('change', (e) => {
-        state.project = e.target.value;
+      $('project-select').addEventListener('change', async (e) => {
+        const val = e.target.value;
+        if (state.backendConnected && val && val.startsWith('/')) {
+          try {
+            const info = await switchWorkspace(val);
+            toast(`Đã chuyển workspace: ${info.project || val}`);
+            await hydrateFromBackend();
+          } catch (err) {
+            toast(`Không chuyển được workspace: ${err.message}`);
+            await hydrateFromBackend();
+          }
+          return;
+        }
+        state.project = val;
         renderAll();
         toast(`Workspace: ${state.project}`);
+      });
+
+      $('skill-zip-input')?.addEventListener('change', async (e) => {
+        const file = (e.target.files || [])[0];
+        e.target.value = '';
+        if (!file || !state.backendConnected) return;
+        try {
+          const dataUrl = await readFileAsDataUrl(file);
+          const res = await uploadSkillZip({
+            filename: file.name,
+            contentBase64: dataUrl,
+          });
+          state.skills = Array.isArray(res && res.skills) ? res.skills : state.skills;
+          state.skillError = '';
+          const names = Array.isArray(res && res.installed) ? res.installed.join(', ') : file.name;
+          toast(`Đã cài skill: ${names}`);
+        } catch (err) {
+          state.skillError = err.message || 'Vetting/import skill thất bại';
+          toast(`Lỗi skill: ${state.skillError}`);
+        }
+        renderSettingsBody();
       });
       $('session-search').addEventListener('input', (e) => {
         state.search = e.target.value;
@@ -3325,6 +3470,57 @@ async function sendPromptStream({
           renderSettingsBody();
           return;
         }
+        const intTest = e.target.closest('.int-test-btn');
+        if (intTest) {
+          if (!state.backendConnected) {
+            toast('Chưa kết nối backend FastAPI');
+            return;
+          }
+          const id = intTest.getAttribute('data-test-int');
+          const it = state.integrations.find((x) => x.id === id);
+          if (!it) return;
+          const typedTok = ($(`int-token-${id}`)?.value || '').trim();
+          state.integrationTestStatus[id] = { testing: true };
+          renderSettingsBody();
+          try {
+            const res = await testIntegration({ id, token: typedTok });
+            state.integrationTestStatus[id] = res;
+            if (res && res.ok) {
+              if (res.detail) it.detail = res.detail;
+              toast(`${it.name}: ${res.detail || 'OK'}`);
+            } else {
+              toast(`${it.name}: lỗi xác thực`);
+            }
+          } catch (err) {
+            state.integrationTestStatus[id] = { ok: false, error: err.message };
+            toast(`Lỗi test ${it.name}: ${err.message}`);
+          }
+          renderSettingsBody();
+          return;
+        }
+        if (e.target.closest('#import-skill-zip-btn')) {
+          if (!state.backendConnected) {
+            toast('Cần kết nối backend để import skill');
+            return;
+          }
+          $('skill-zip-input')?.click();
+          return;
+        }
+        const delSkill = e.target.closest('.del-skill-btn');
+        if (delSkill) {
+          const sname = delSkill.getAttribute('data-del-skill');
+          if (!sname || !state.backendConnected) return;
+          try {
+            await deleteSkill(sname);
+            state.skills = state.skills.filter((sk) => sk.name !== sname);
+            state.skillError = '';
+            renderSettingsBody();
+            toast(`Đã xóa skill ${sname}`);
+          } catch (err) {
+            toast(`Lỗi xóa skill: ${err.message}`);
+          }
+          return;
+        }
         const intEdit = e.target.closest('.int-edit-btn');
         if (intEdit) {
           const id = intEdit.getAttribute('data-edit-int');
@@ -3470,6 +3666,7 @@ async function sendPromptStream({
         settingsDraft = { ...state.settings };
         state.llmTestResult = null;
         applyThemePreview(state.settings.theme);
+        applyLanguage(state.settings.language);
         updateSettingsDirty(false);
         renderSettingsBody();
       });
@@ -3549,7 +3746,12 @@ async function sendPromptStream({
       async function loadMemorySummary() {
         if (!state.backendConnected) return;
         try {
-          state.memorySummary = await fetchMemory();
+          const [memRes, skillsRes] = await Promise.all([
+            fetchMemory().catch(() => null),
+            fetchSkills().catch(() => null),
+          ]);
+          if (memRes) state.memorySummary = memRes;
+          if (skillsRes && Array.isArray(skillsRes.skills)) state.skills = skillsRes.skills;
           if (state.settingsTab === 'agent' && !$('settings-modal').classList.contains('hidden')) {
             renderSettingsBody();
           }
@@ -3569,19 +3771,33 @@ async function sendPromptStream({
             return;
           }
 
-          const [ws, settingsRes, filesRes, diffsRes, sessionsRes] = await Promise.all([
+          const [ws, settingsRes, filesRes, diffsRes, sessionsRes, workspacesRes] = await Promise.all([
             fetchWorkspace(),
             fetchSettings(),
             fetchFiles('', 300),
             fetchDiffs(),
             fetchSessions(),
+            fetchWorkspaces().catch(() => null),
           ]);
 
           if (ws) {
             state.project = ws.project || state.project;
             state.branch = ws.branch || state.branch;
-            const projSel = $('project-select');
-            if (projSel) {
+          }
+
+          const projSel = $('project-select');
+          if (projSel) {
+            if (workspacesRes && Array.isArray(workspacesRes.workspaces) && workspacesRes.workspaces.length) {
+              state.workspaces = workspacesRes.workspaces;
+              projSel.innerHTML = workspacesRes.workspaces
+                .map((w) => `<option value="${esc(w.path)}" class="bg-elevated text-ink"${w.active ? ' selected' : ''}>${esc(w.name)}</option>`)
+                .join('');
+              const activeWs = workspacesRes.workspaces.find((w) => w.active);
+              if (activeWs) {
+                projSel.value = activeWs.path;
+                state.project = activeWs.name || state.project;
+              }
+            } else {
               projSel.innerHTML = `<option value="${esc(state.project)}" class="bg-elevated text-ink">${esc(state.project)}</option>`;
               projSel.value = state.project;
             }
@@ -3593,6 +3809,7 @@ async function sendPromptStream({
             if (settingsRes.settings) {
               state.settings = { ...state.settings, ...settingsRes.settings };
               applyThemePreview(state.settings.theme);
+              applyLanguage(state.settings.language);
             }
             if (Array.isArray(settingsRes.subagents)) state.subagents = settingsRes.subagents;
             if (Array.isArray(settingsRes.secrets)) state.secrets = settingsRes.secrets;
@@ -3634,6 +3851,7 @@ async function sendPromptStream({
         }
       }
 
+      applyLanguage(state.settings.language);
       renderAll();
       hydrateFromBackend();
     })();

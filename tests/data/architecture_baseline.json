@@ -1107,6 +1107,7 @@
       "redact_value"
     ],
     "server": [
+      "IntegrationNotifier",
       "LLMFactory",
       "MCPManager",
       "RuntimeManager",

@@ -8,6 +8,8 @@ import copy
 import json
 import logging
 import re
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -37,13 +39,34 @@ from kinetic_sdk.security import (
     redact_secrets,
 )
 from kinetic_sdk.server.config import ServerConfig
+from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
 from kinetic_sdk.server.runtime_manager import RuntimeManager
 from kinetic_sdk.server.settings_store import SettingsStore
-from kinetic_sdk.server.workspace_ops import get_git_diffs, read_workspace_file
-from kinetic_sdk.subagent import AsyncDelegateTool, SubagentSpec
+from kinetic_sdk.server.workspace_ops import (
+    PathTraversalError,
+    get_git_diffs,
+    get_workspace_info,
+    read_workspace_file,
+)
+from kinetic_sdk.skills import (
+    FileSystemSkillLoader,
+    SkillActivationHook,
+    SkillParseError,
+    SkillRegistry,
+    SkillVetError,
+    ZipSkillError,
+    add_skill_from_zip,
+)
+from kinetic_sdk.subagent import (
+    AsyncDelegateBatchTool,
+    AsyncDelegateTool,
+    SpawnBudget,
+    SubagentSpec,
+)
 from kinetic_sdk.terminal import TerminalTool
 from kinetic_sdk.testing import MockLLMClient, text_response, tool_response
+from kinetic_sdk.web import WebFetchTool
 from kinetic_sdk.workspace import LocalWorkspace
 
 logger = logging.getLogger(__name__)
@@ -55,6 +78,7 @@ MUTATING_GIT_ACTIONS = frozenset({"add", "commit", "push", "pull", "checkout", "
 IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 _UPLOAD_ID_RE = re.compile(r"^up_[0-9a-f]{8,32}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 _HIGH_RISK_SHELL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b", re.IGNORECASE), "Recursive forced delete (rm -rf)"),
     (re.compile(r"\bsudo\b", re.IGNORECASE), "Privilege escalation (sudo)"),
@@ -105,6 +129,12 @@ def classify_tool_risk(tool_name: str, tool_input: dict[str, Any]) -> tuple[str,
 
     if tool_name in ("glob", "grep"):
         return "low", "Read-only search"
+
+    if tool_name == "web_fetch":
+        return "low", "Read-only SSRF-guarded URL fetch"
+
+    if tool_name in ("delegate", "delegate_batch"):
+        return "low", "Subagent delegation"
 
     if tool_name == "memory":
         action = str(tool_input.get("action") or "search").lower()
@@ -359,6 +389,14 @@ def _tool_verb_and_target(tool_name: str, tool_input: dict[str, Any]) -> tuple[s
         )
     if tool_name == "delegate":
         return "Delegate", f"@{tool_input.get('subagent_name', 'subagent')}"
+    if tool_name == "delegate_batch":
+        tasks_val = tool_input.get("tasks") or []
+        return "Delegate Batch", f"{len(tasks_val)} tasks"
+    if tool_name == "web_fetch":
+        return "Fetch", str(tool_input.get("url") or "")
+    if tool_name == "memory":
+        action = str(tool_input.get("action") or "search")
+        return f"Memory {action}", str(tool_input.get("query") or tool_input.get("text") or "")[:60]
     return tool_name, json.dumps(tool_input, ensure_ascii=False)[:80]
 
 
@@ -393,6 +431,20 @@ def _build_demo_mock_llm(prompt: str, mode: str, workspace_root: Path) -> MockLL
                     "Để dùng LLM thật (OpenAI, Anthropic, Gemini, DeepSeek, Ollama...), "
                     "hãy mở **Settings & MCP → LLM** và nhập API Key, hoặc đặt biến môi trường "
                     "`OPENAI_API_KEY` / `LLM_API_KEY` rồi gửi lại yêu cầu."
+                ),
+            ]
+        )
+    if any(k in lower for k in ("delegate", "subagent", "ủy quyền")):
+        return MockLLMClient(
+            [
+                tool_response(
+                    call_id="demo_del_1",
+                    name="delegate",
+                    arguments={"subagent_name": "researcher", "task_prompt": prompt[:200]},
+                ),
+                text_response(
+                    "**[Demo Mode — Subagent Delegation]**\n\n"
+                    "Đã ủy quyền thật qua `AsyncDelegateTool` cho `@researcher` và tổng hợp kết quả."
                 ),
             ]
         )
@@ -438,16 +490,19 @@ class SessionManager:
         settings_store: SettingsStore,
         *,
         llm_factory: LLMFactory | None = None,
+        notifier: IntegrationNotifier | None = None,
     ) -> None:
         self.config = config
         self.settings_store = settings_store
         self._llm_factory = llm_factory
+        self._notifier = notifier or IntegrationNotifier()
         self._lock = threading.Lock()
         self._state_dir = config.state_dir or (config.workspace_root / ".gow")
         self._sessions_path = self._state_dir / "sessions.json"
         self._uploads_dir = self._state_dir / "uploads"
         self._memory_path = self._state_dir / "memory.json"
         self._audit_path = self._state_dir / "audit.jsonl"
+        self._skills_dir = self._state_dir / "skills"
         self._runtime_manager = RuntimeManager(self.config.workspace_root, self._state_dir)
         self._mcp_manager = MCPManager()
         self._memory: JsonFileMemory | None = None
@@ -699,6 +754,122 @@ class SessionManager:
         except OSError:
             pass
         return {"ok": True, "count": 0}
+
+    # --- skills (SKILL.md + zip vetting) -------------------------------
+
+    def _load_skill_registry(self, workspace_root: Path | None = None) -> SkillRegistry:
+        reg = SkillRegistry()
+        ws_skills = (workspace_root or self.config.workspace_root) / "skills"
+        if ws_skills.is_dir():
+            try:
+                reg.load_from(FileSystemSkillLoader(ws_skills))
+            except Exception as exc:  # noqa: BLE001 - fail-soft on bad local skill dir
+                logger.warning("Failed to scan workspace skills %s: %s", ws_skills, exc)
+        if self._skills_dir.is_dir():
+            try:
+                reg.load_from(FileSystemSkillLoader(self._skills_dir))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to scan persisted skills %s: %s", self._skills_dir, exc)
+        return reg
+
+    def list_skills(self) -> list[dict[str, Any]]:
+        reg = self._load_skill_registry()
+        items = [
+            {
+                "name": s.name,
+                "description": s.description,
+                "source": s.source,
+                "type": s.type,
+                "removable": (self._skills_dir / s.name).is_dir(),
+            }
+            for s in reg.list_skills()
+        ]
+        items.sort(key=lambda x: str(x["name"]))
+        return items
+
+    def install_skill_zip(self, filename: str, content_b64: str) -> dict[str, Any]:
+        raw_b64 = (content_b64 or "").strip()
+        if raw_b64.startswith("data:") and ";base64," in raw_b64:
+            _, raw_b64 = raw_b64.split(";base64,", 1)
+        try:
+            data = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"Invalid base64 zip payload: {exc}") from exc
+        if not data:
+            raise ValueError("Uploaded skill zip is empty")
+        if len(data) > self.config.max_upload_bytes:
+            raise ValueError(
+                f"Skill zip exceeds limit ({len(data)} > {self.config.max_upload_bytes} bytes)"
+            )
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tf:
+                tf.write(data)
+                tmp_path = Path(tf.name)
+            self._skills_dir.mkdir(parents=True, exist_ok=True)
+            reg = self._load_skill_registry()
+            accepted = add_skill_from_zip(
+                reg,
+                tmp_path,
+                persist_dir=self._skills_dir,
+                raise_on_critical=True,
+            )
+            if not accepted:
+                raise ValueError("No valid SKILL.md found in zip archive")
+            return {
+                "installed": [s.name for s in accepted],
+                "skills": self.list_skills(),
+            }
+        except (SkillVetError, ZipSkillError, SkillParseError, OSError) as exc:
+            raise ValueError(f"Skill vetting/import failed: {exc}") from exc
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def delete_skill(self, name: str) -> bool:
+        clean = (name or "").strip()
+        if not _SKILL_NAME_RE.match(clean):
+            return False
+        base = self._skills_dir.resolve()
+        target = (self._skills_dir / clean).resolve()
+        if base not in target.parents or not target.is_dir():
+            return False
+        shutil.rmtree(target)
+        return True
+
+    # --- workspace switching -------------------------------------------
+
+    def switch_workspace(self, target_path: str) -> dict[str, Any]:
+        if self._active_runs:
+            raise ValueError("Cannot switch workspace while an agent run is active")
+        candidate = Path(target_path).expanduser().resolve()
+        allowed = self.config.list_allowed_workspaces()
+        if candidate not in allowed:
+            raise PathTraversalError(f"Workspace {target_path!r} is not in allowed workspaces")
+        self.config.workspace_root = candidate
+        if not getattr(self.config, "_explicit_state_dir", False):
+            new_state = candidate / ".gow"
+            self.config.state_dir = new_state
+            self._state_dir = new_state
+            self._sessions_path = new_state / "sessions.json"
+            self._uploads_dir = new_state / "uploads"
+            self._memory_path = new_state / "memory.json"
+            self._audit_path = new_state / "audit.jsonl"
+            self._skills_dir = new_state / "skills"
+            self._memory = None
+            self.settings_store = SettingsStore(new_state / "settings.json")
+            self._runtime_manager = RuntimeManager(candidate, new_state)
+            with self._lock:
+                self._sessions.clear()
+            self._load_sessions()
+            if not self._sessions:
+                self.create_session(title="Phiên mới")
+        else:
+            self._runtime_manager = RuntimeManager(candidate, self._state_dir)
+        return get_workspace_info(candidate)
 
     # --- worktree actions ----------------------------------------------
 
@@ -1068,6 +1239,8 @@ class SessionManager:
                 )
             )
 
+        tools.append(WebFetchTool())
+
         settings = raw_bundle["settings"]
         if settings.get("subagentsEnabled", True):
             specs = [
@@ -1081,10 +1254,20 @@ class SessionManager:
                 if sa.get("enabled", True) and sa.get("name")
             ]
             if specs:
+                spawn_budget = SpawnBudget(max_total_tool_calls=60)
+                sub_factory = self._build_subagent_llm_factory(is_demo=is_demo)
                 tools.append(
                     AsyncDelegateTool(
                         subagents=specs,
-                        llm_factory=self._build_subagent_llm_factory(is_demo=is_demo),
+                        budget=spawn_budget,
+                        llm_factory=sub_factory,
+                    )
+                )
+                tools.append(
+                    AsyncDelegateBatchTool(
+                        subagents=specs,
+                        budget=spawn_budget,
+                        llm_factory=sub_factory,
                     )
                 )
 
@@ -1093,10 +1276,17 @@ class SessionManager:
 
         return tools, {t.name for t in tools}
 
-    def _build_system_prompt(self, mode: str, files: list[str]) -> str:
+    def _build_system_prompt(
+        self,
+        mode: str,
+        files: list[str],
+        *,
+        workspace_root: Path | None = None,
+    ) -> str:
+        ws_root = workspace_root or self.config.workspace_root
         base = (
             f"You are Gow (Kinetic Agent SDK), an expert software engineering assistant "
-            f"operating inside workspace '{self.config.workspace_root.name}'. "
+            f"operating inside workspace '{ws_root.name}'. "
             "Be concise, accurate, and inspect real files before making changes."
         )
         if mode == "plan":
@@ -1105,6 +1295,16 @@ class SessionManager:
             base += "\nCurrent mode: REVIEW. Inspect code and report bugs, risks, and concrete suggestions without editing."
         if files:
             base += "\nAttached workspace files for context: " + ", ".join(files)
+        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+            doc_path = ws_root / doc_name
+            if doc_path.is_file():
+                try:
+                    excerpt = doc_path.read_text(encoding="utf-8", errors="replace")[:3000].strip()
+                    if excerpt:
+                        base += f"\n\nRepository instructions ({doc_name} excerpt):\n{excerpt}"
+                except OSError:
+                    pass
+                break
         return base
 
     def _build_prompt_with_attachments(
@@ -1288,11 +1488,24 @@ class SessionManager:
             except ValueError:
                 pass
 
-        rec.conversation.system_prompt = self._build_system_prompt(effective_mode, attached)
+        rec.conversation.system_prompt = self._build_system_prompt(
+            effective_mode, attached, workspace_root=active_ws_root
+        )
+
+        skill_registry = self._load_skill_registry(active_ws_root)
+        loaded_skills = skill_registry.list_skills()
 
         event_bus = EventBus()
         hooks = HookRegistry()
+        if loaded_skills:
+            hooks.register(
+                HookPoint.BEFORE_LLM_CALL,
+                SkillActivationHook(loaded_skills, include_description=True),  # type: ignore[arg-type]
+            )
         tool_items_by_name: dict[str, list[dict[str, Any]]] = {}
+        last_delegate_task: list[str] = [""]
+        running_subagents: list[dict[str, Any]] = []
+        bg_notify_tasks: list[asyncio.Task[Any]] = []
         assistant_item: dict[str, Any] = {
             "id": _uid("a"),
             "kind": "assistant",
@@ -1302,9 +1515,37 @@ class SessionManager:
         assistant_added = False
         run_holder: dict[str, ActiveRun] = {}
 
+        def _fire_notification(ev_name: str, summary: str) -> None:
+            integrations = raw_bundle.get("integrations", [])
+            if not any(isinstance(it, dict) and it.get("connected") for it in integrations):
+                return
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+
+            async def _send() -> None:
+                try:
+                    await asyncio.to_thread(
+                        self._notifier.notify_event,
+                        ev_name,
+                        summary,
+                        integrations,
+                        secret_map,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+
+            bg_notify_tasks.append(loop.create_task(_send()))
+
         def before_tool_hook(context: HookContext) -> HookResult:
             tname = context.tool_name or "tool"
             tinput = dict(context.tool_input or {})
+            if tname == "delegate":
+                last_delegate_task[0] = str(tinput.get("task_prompt") or "")[:120]
+            elif tname == "delegate_batch":
+                tasks_val = tinput.get("tasks") or []
+                last_delegate_task[0] = f"{len(tasks_val)} parallel tasks"
             verb, target = _tool_verb_and_target(tname, tinput)
             item = {
                 "id": _uid("t"),
@@ -1367,6 +1608,21 @@ class SessionManager:
                         "output": output_text,
                     },
                 )
+            if tname in ("delegate", "delegate_batch") and running_subagents:
+                summary_line = output_text.splitlines()[0][:140] if output_text.strip() else ""
+                while running_subagents:
+                    sa_item = running_subagents.pop(0)
+                    sa_item["status"] = "error" if is_err else "done"
+                    if summary_line:
+                        sa_item["steps"].append(summary_line)
+                    push(
+                        "subagent.finished",
+                        {
+                            "id": sa_item["id"],
+                            "status": sa_item["status"],
+                            "steps": list(sa_item["steps"]),
+                        },
+                    )
             return HookResult(should_continue=True)
 
         async def permission_hook(ctx: HookContext) -> HookResult:
@@ -1413,6 +1669,10 @@ class SessionManager:
                     "riskLevel": risk_level,
                     "riskReason": risk_reason,
                 },
+            )
+            _fire_notification(
+                "permission.requested",
+                f"Approval needed ({risk_level}): {tname} — {cmd[:200]}",
             )
             try:
                 approved = await asyncio.wait_for(
@@ -1492,6 +1752,20 @@ class SessionManager:
                         "outputTokens": out,
                     },
                 )
+            elif ev.type == "subagent.spawned":
+                spec_name = str(ev.payload.get("spec_name") or "subagent")
+                agent_id = str(ev.payload.get("agent_id") or _uid("sa"))
+                sa_item: dict[str, Any] = {
+                    "id": f"sa_{agent_id[:10]}",
+                    "kind": "subagent",
+                    "name": spec_name,
+                    "task": last_delegate_task[0] or prompt[:80],
+                    "status": "running",
+                    "steps": [f"Spawned @{spec_name} ({agent_id[:8]})"],
+                }
+                rec.items.append(sa_item)
+                running_subagents.append(sa_item)
+                push("subagent.spawned", sa_item)
             elif ev.type == "agent.plan_created":
                 steps = [
                     {"label": str(st), "status": "todo"}
@@ -1533,6 +1807,9 @@ class SessionManager:
             max_verification_retries=int(settings.get("maxVerificationRetries") or 2),
             session_id=session_id,
         )
+        for tool in tools:
+            if isinstance(tool, (AsyncDelegateTool, AsyncDelegateBatchTool)):
+                tool.bind(agent)
 
         active_run = ActiveRun(agent=agent)
         run_holder["run"] = active_run
@@ -1609,6 +1886,11 @@ class SessionManager:
                     }
                     rec.items.append(tg_item)
                     push("verification.completed", {"gateStatus": rec.gate_status, "item": tg_item})
+                    if not all_ok:
+                        _fire_notification(
+                            "verification.failed",
+                            f"TestGate FAILED in session '{rec.title}'",
+                        )
 
                 new_title = await self._maybe_generate_title(rec, prompt, settings, is_demo=is_demo)
                 if new_title:
@@ -1632,6 +1914,10 @@ class SessionManager:
                         "demo": is_demo,
                     },
                 )
+                _fire_notification(
+                    "agent.done",
+                    f"Completed '{rec.title}' ({rec.iterations} iters, {rec.tokens} tok)",
+                )
             except asyncio.CancelledError:
                 assistant_item["streaming"] = False
                 sys_item = {"id": _uid("sys"), "kind": "system", "text": "Đã dừng lượt chạy."}
@@ -1643,6 +1929,7 @@ class SessionManager:
                 err_item = {"id": _uid("sys"), "kind": "system", "text": f"Lỗi: {err_msg}"}
                 rec.items.append(err_item)
                 push("agent.error", {"error": err_msg})
+                _fire_notification("agent.error", f"Error in '{rec.title}': {err_msg[:200]}")
             finally:
                 try:
                     await asyncio.to_thread(mcp_registry.close_all)
