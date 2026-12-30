@@ -1,13 +1,16 @@
 # ADR-0010 — One loop for `Agent` and `AsyncAgent`
 
-Status: **in progress** — slice 1 shipped: `agent/common.py` (17 shared
-helpers) and `agent/loop_steps.py` (final-answer acceptance as an effect
-generator with sync/async drivers).
+Status: **Slice 2 shipped** — `agent/common.py` (17 shared helpers) and
+`agent/loop_steps.py` (effect generators + `drive` / `drive_async` for
+`accept_final_answer`, `drain_inbox_step`, `check_budget_step`,
+`compact_context_step`, `check_context_integrity_step`, `call_llm_step`,
+`tool_error_guidance_step`, `execute_tool_calls_step`,
+`execute_tool_calls_parallel_step`, and `run_loop_step`).
 
 ## Context
 
 `Agent` (threads, blocking) and `AsyncAgent` (`await`) implement the same
-tool-calling loop twice. Measured on the current tree:
+tool-calling loop twice. Measured on the baseline tree:
 
 | Signal | Value |
 |---|---|
@@ -17,8 +20,9 @@ tool-calling loop twice. Measured on the current tree:
 | Methods >75% similar | 33, ~730 lines |
 
 The drift is not hypothetical: `cancel()` had already diverged (25 vs 12
-lines) and `_recall_memory` / `offer_execution_feedback` differ in behaviour,
-not just style. Every loop fix must be applied twice and verified twice.
+lines), `_recall_memory` / `offer_execution_feedback` differ in behaviour,
+and sequential pending-confirmation bookkeeping had diverged between sync
+(`calls[index:]`) and async (`calls[index + 1:]`) until Slice 2 unified them.
 
 Why they were not merged so far: the loop interleaves three things that are
 runtime-specific — `self._emit()` (sync call vs coroutine), tool execution
@@ -61,15 +65,17 @@ event loop into the sync path (A) or a codegen step (C).
 
 1. ~~Define `LoopEffect` and driver~~ — done for `emit` / `verify` /
    `verification_failed` / `escalate` / `raise_not_verified` in
-   `agent/loop_steps.py` (see `accept_final_answer` + `drive`).
-2. Port the rest of `_run_loop` step by step (tool batch, `call_llm`,
-   compaction, budget, inbox drain), one PR per step. Each step is a generator
-   in `loop_steps.py`; the agent classes keep only the drivers.
-3. `Agent._run_loop` performs each effect synchronously; `AsyncAgent._run_loop`
-   awaits it. Both keep their existing public behaviour and events.
-4. Port `_run_with_guard`, `_execute_tool_calls*` and the memory/journal
-   effect sites in later slices, one PR each.
-5. Delete the duplicated helpers that B absorbs.
+   `agent/loop_steps.py` (see `accept_final_answer` + `drive` + `drive_async`).
+2. ~~Port the rest of `_run_loop` step by step (tool batch, `call_llm`,
+   compaction, budget, inbox drain)~~ — done in Slice 2 (`run_loop_step`,
+   `execute_tool_calls_step`, `execute_tool_calls_parallel_step`,
+   `call_llm_step`, `compact_context_step`, `check_context_integrity_step`,
+   `check_budget_step`, `drain_inbox_step`, `tool_error_guidance_step`).
+3. ~~`Agent._run_loop` performs each effect synchronously; `AsyncAgent._run_loop`
+   awaits it.~~ — done via `_loop_handlers()` + `drive` / `drive_async`.
+4. Port `_run_with_guard`, `_prepare_call`/`_finalize_call` and the remaining
+   lifecycle effect sites in later slices, one PR each.
+5. Delete any remaining duplicated helpers that later slices absorb.
 
 ## Acceptance criteria (any slice)
 

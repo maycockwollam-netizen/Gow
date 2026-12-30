@@ -8,12 +8,12 @@ from __future__ import annotations
 from kinetic_sdk.llm.client import LLMClient, LLMResponse
 from kinetic_sdk.llm.evaluation import (
     Baseline,
-    EvaluationDataset,
-    EvaluationRunner,
-    Evaluator,
     EvalCase,
     EvalInstance,
     EvalResult,
+    EvaluationDataset,
+    EvaluationRunner,
+    Evaluator,
     ExactMatchEvaluator,
     InMemoryBaselineStore,
     StructuredOutputEvaluator,

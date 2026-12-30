@@ -37,14 +37,13 @@ concurrent task; independent agents run concurrently just fine.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import threading
 import time
 import uuid
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Iterable, Literal
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal
 
 from kinetic_sdk.agent.agent import AnswerNotVerifiedError
 from kinetic_sdk.agent.async_classifier import (
@@ -71,7 +70,7 @@ from kinetic_sdk.agent.config import (
     config_kwargs,
     validate_agent_config,
 )
-from kinetic_sdk.agent.effort import Effort, EffortContext, EffortPolicy
+from kinetic_sdk.agent.effort import Effort, EffortPolicy
 from kinetic_sdk.agent.engine_integration import (
     AutonomyActionTaken,
     consume_autonomy_decision,
@@ -79,9 +78,6 @@ from kinetic_sdk.agent.engine_integration import (
     record_execution_feedback,
     run_autonomy_stage,
     run_multi_agent_stage,
-)
-from kinetic_sdk.agent.execution import (
-    enforce_parallel_thread_safety,
 )
 from kinetic_sdk.agent.execution_idempotency import (
     ExecutionOutcome,
@@ -97,10 +93,21 @@ from kinetic_sdk.agent.intelligence.orchestration import (
 )
 from kinetic_sdk.agent.journal import ExecutionJournal, JournalRecorder
 from kinetic_sdk.agent.loop_steps import (
-    FAIL,
-    RETRY,
+    STREAM_NOT_SUPPORTED,
+    Effect,
     FinalAnswerOutcome,
+    PendingConfirmationSignal,
     accept_final_answer,
+    call_llm_step,
+    check_budget_step,
+    check_context_integrity_step,
+    compact_context_step,
+    drain_inbox_step,
+    drive_async,
+    execute_tool_calls_parallel_step,
+    execute_tool_calls_step,
+    run_loop_step,
+    tool_error_guidance_step,
 )
 from kinetic_sdk.agent.memory_wiring import (
     clear_working_memory as _clear_working_memory_impl,
@@ -117,15 +124,12 @@ from kinetic_sdk.agent.memory_wiring import (
 from kinetic_sdk.agent.modes import AgentMode
 from kinetic_sdk.agent.orchestrator import (
     DEFAULT_AUTONOMY_TIMEOUT,
-    budget_check,
     system_prompt_append,
     tool_output_for_state,
 )
 from kinetic_sdk.agent.planning import AnswerVerifier, Plan, PlanStrategy
 from kinetic_sdk.agent.result import AgentResult
 from kinetic_sdk.agent.structured import (
-    DEFAULT_STRUCTURED_RETRIES,
-    OUTPUT_SCHEMA_TOOL,
     can_use_output_tool,
     output_tool_instruction,
     schema_instruction,
@@ -149,7 +153,6 @@ from kinetic_sdk.agent.verification import (
 from kinetic_sdk.agent.verification import (
     interpret_verdict as _interpret_verdict_impl,
 )
-from kinetic_sdk.context import assemble_request, validate_state
 from kinetic_sdk.context.injection import InjectionGuard
 from kinetic_sdk.context.manager import (
     ContextManager,
@@ -182,15 +185,6 @@ from kinetic_sdk.tool.validation import validate_tool_input
 from kinetic_sdk.verify import verification_schema
 
 logger = logging.getLogger(__name__)
-
-#: Same request-local reflection suffix as the sync agent — appended to the
-#: system prompt, never written into history.
-_REFLECTION_INSTRUCTION = (
-    "REFLECTION — your previous tool call(s) failed. Before acting again:\n"
-    "1. State the likely cause (missing precondition, bad arguments, capacity).\n"
-    "2. State what you will change.\n"
-    "Do not repeat the exact failing call with the same arguments."
-)
 
 if TYPE_CHECKING:
     from kinetic_sdk.replay.checkpoint import CheckpointManager
@@ -777,226 +771,111 @@ class AsyncAgent(AgentLoopCommon):
             },
         )
 
+    def _loop_handlers(self) -> dict[str, Callable[[Effect], Any]]:
+        """Async/sync effect handlers for shared generators in ``loop_steps``."""
+        return {
+            "emit": lambda e: self._emit(e[1], e[2]),
+            "wait_pause": lambda _e: self._pause_event.wait(),
+            "maybe_replan": lambda _e: self._maybe_replan(),
+            "run_blocking": lambda e: asyncio.to_thread(e[1], *e[2:]),
+            "trigger_hooks": lambda e: self._trigger_hooks(e[1], e[2]),
+            "llm_chat": lambda e: self.llm.chat(
+                messages=e[1], tools=e[2], system=e[3], **e[4]
+            ),
+            "llm_chat_stream": lambda e: self._consume_llm_stream(e[1], e[2], e[3], e[4]),
+            "record_usage": lambda e: self._record_usage(e[1]),
+            "check_structured": lambda e: self._check_structured(e[1], e[2], e[3]),
+            "accept_final_answer": lambda e: self._accept_final_answer(
+                e[1],
+                iteration=e[2],
+                verification_retries_left=e[3],
+                escalated=e[4],
+            ),
+            "persist_state": lambda _e: self._persist_state(),
+            "run_autonomy_round": lambda e: self._run_autonomy_round(e[1], stage=e[2]),
+            "inbox_get_nowait": lambda _e: self._inbox_get_nowait(),
+            "maybe_escalate": lambda e: self._maybe_escalate(
+                e[1], triggered_by_error=e[2], already_escalated=e[3]
+            ),
+            "raise_not_verified": lambda e: self._raise_answer_not_verified(e[1], e[2]),
+            "prepare_call": lambda e: self._prepare_call_or_pending(e[1]),
+            "execute_one": lambda e: self._execute_one_or_pending(e[1]),
+            "dispatch_parallel": lambda e: self._dispatch_parallel_calls(e[1]),
+            "retry_transient_tool": lambda e: self._retry_transient_tool(e[1], e[2], e[3], e[4]),
+            "finalize_call": lambda e: self._finalize_call(e[1], e[2], e[3]),
+            "emit_tool_call_finished": lambda e: self._emit_tool_call_finished(e[1], e[2]),
+            "save_pending_confirmation_checkpoint": (
+                lambda _e: self._save_pending_confirmation_checkpoint()
+            ),
+            "reraise": lambda e: self._reraise(e[1]),
+        }
+
+    @staticmethod
+    def _reraise(exc: BaseException) -> None:
+        raise exc
+
+    def _inbox_get_nowait(self) -> tuple[bool, Any]:
+        try:
+            return True, self._inbox.get_nowait()
+        except asyncio.QueueEmpty:
+            return False, None
+
+    async def _prepare_call_or_pending(self, call: ToolCall) -> Any:
+        try:
+            return await self._prepare_call(call)
+        except PendingConfirmationError as exc:
+            return PendingConfirmationSignal(exc)
+
+    async def _execute_one_or_pending(self, call: ToolCall) -> Any:
+        try:
+            return await self._execute_one(call)
+        except PendingConfirmationError as exc:
+            return PendingConfirmationSignal(exc)
+
+    async def _consume_llm_stream(
+        self,
+        messages: Any,
+        tools: Any,
+        system: Any,
+        extra_kwargs: dict[str, Any],
+    ) -> Any:
+        try:
+            final: LLMResponse | None = None
+            async for event in self.llm.chat_stream(
+                messages=messages, tools=tools, system=system, **extra_kwargs
+            ):
+                if event.type == "text" and isinstance(event.delta, str):
+                    await self._emit("agent.text_delta", {"delta": event.delta})
+                elif event.type == "done" and isinstance(event.delta, LLMResponse):
+                    final = event.delta
+            return final
+        except NotImplementedError:
+            return STREAM_NOT_SUPPORTED
+
     async def _run_loop(
         self,
         stream: bool = False,
         output_schema: dict[str, Any] | None = None,
         structured_retries: int | None = None,
     ) -> str:
-        """The tool-calling loop, with mid-run FLASH -> MAX escalation."""
-        final_text = ""
-        iteration = 0
-        escalated = False
-        last_had_tool_calls = False
-        retries_left = (
-            DEFAULT_STRUCTURED_RETRIES if structured_retries is None else structured_retries
+        """The tool-calling loop, driven asynchronously from ``loop_steps`` (ADR-0010)."""
+        return await drive_async(
+            run_loop_step(
+                self,
+                stream=stream,
+                output_schema=output_schema,
+                structured_retries=structured_retries,
+            ),
+            self._loop_handlers(),
         )
-        verification_retries_left = self.max_verification_retries
-        rejected_answer: tuple[str, str] | None = None
-        while iteration < self.max_iterations:
-            await self._pause_event.wait()
-            if self._cancel_event.is_set():
-                logger.info("Agent run cancelled at iteration %d", iteration)
-                await self._emit("agent.cancelled", {"iteration": iteration})
-                return final_text
-            # Honour a pending Autonomy REPLAN proposal (bounded per run)
-            # before the next turn so the refreshed plan drives it.
-            await self._maybe_replan()
-            await self._emit("agent.turn_started", {"iteration": iteration, "mode": self.mode.value})
-            await self._maybe_compact_context()
-            hook_results = await self._trigger_hooks(
-                HookPoint.BEFORE_LLM_CALL,
-                HookContext(
-                    point=HookPoint.BEFORE_LLM_CALL,
-                    run_id=self._run_id,
-                    iteration=iteration,
-                    user_message=self._first_user_message(),
-                ),
-            )
-            # Re-check after hooks: a hook is a common place for UI-driven
-            # cancellation, and it should prevent the imminent LLM call.
-            if self._cancel_event.is_set():
-                logger.info("Agent run cancelled at iteration %d", iteration)
-                await self._emit("agent.cancelled", {"iteration": iteration})
-                return final_text
-            details, budget_stop = budget_check(self.run_budget)
-            if budget_stop is not None:
-                logger.warning("Run budget exceeded")
-                await self._emit("agent.budget_exceeded", details or {})
-                return budget_stop
-            reflect_this_turn = self.reflection_on_error and self._pending_reflection
-            self._pending_reflection = False
-            system_append = self._system_prompt_append(hook_results)
-            if reflect_this_turn:
-                system_append = (
-                    f"{system_append}\n\n{_REFLECTION_INSTRUCTION}"
-                    if system_append
-                    else _REFLECTION_INSTRUCTION
-                )
-                await self._emit("agent.reflection_prompted", {})
-            effort: Effort | None = None
-            if self.effort_policy is not None:
-                effort = self.effort_policy.effort_for(
-                    EffortContext(
-                        iteration=iteration,
-                        previous_had_tool_calls=last_had_tool_calls,
-                    )
-                )
-            response = await self._call_llm(
-                stream=stream, system_append=system_append, effort=effort
-            )
-            await self._trigger_hooks(
-                HookPoint.AFTER_LLM_CALL,
-                HookContext(
-                    point=HookPoint.AFTER_LLM_CALL,
-                    run_id=self._run_id,
-                    iteration=iteration,
-                    llm_response=response,
-                ),
-            )
-            self.state.add_assistant(self._assistant_content(response))
-            if response.reasoning_text:
-                await self._emit(
-                    "agent.reasoning_trace", {"text": response.reasoning_text, "iteration": iteration}
-                )
-            await self._emit(
-                "agent.llm_response",
-                {"tool_calls": len(response.tool_calls), "stop_reason": response.stop_reason},
-            )
 
-            # A structured answer may arrive as plain text OR, while the
-            # ``respond`` pseudo-tool is active, as a tool call whose
-            # arguments ARE the answer.
-            structured_call = next(
-                (call for call in response.tool_calls if call.name == OUTPUT_SCHEMA_TOOL),
-                None,
-            )
-            final_answer: str | None = None
-            if structured_call is not None:
-                if output_schema is None:  # pragma: no cover - respond implies a schema
-                    raise RuntimeError(
-                        "internal invariant: respond tool emitted without an output_schema"
-                    )
-                final_answer = json.dumps(structured_call.arguments)
-                # Keep history replay-valid: every tool_use gets a tool_result.
-                self.state.add_tool_result(
-                    structured_call.id, "answer recorded", is_error=False
-                )
-                for call in response.tool_calls:
-                    if call.id != structured_call.id:
-                        self.state.add_tool_result(
-                            call.id, "skipped: answer submitted via respond", is_error=True
-                        )
-                decision = await self._check_structured(
-                    output_schema, final_answer, retries_left
-                )
-                if decision == "retry":
-                    retries_left -= 1
-                    iteration += 1
-                    continue
-            elif not response.tool_calls:
-                final_answer = response.content
-                if output_schema is not None:
-                    decision = await self._check_structured(
-                        output_schema, final_answer, retries_left
-                    )
-                    if decision == "retry":
-                        retries_left -= 1
-                        iteration += 1
-                        continue
-
-            if final_answer is not None:
-                final_text = final_answer
-                # Same shared step generator as the sync agent, driven with
-                # awaitable handlers (ADR-0010).
-                outcome = await self._accept_final_answer(
-                    final_answer,
-                    iteration=iteration,
-                    verification_retries_left=verification_retries_left,
-                    escalated=escalated,
-                )
-                verification_retries_left = outcome.verification_retries_left
-                escalated = outcome.escalated
-                if outcome.action == FAIL:
-                    return final_text
-                if outcome.action == RETRY:
-                    rejected_answer = outcome.rejected
-                    iteration += 1
-                    continue
-                rejected_answer = None
-                # Persist only at replay-valid boundaries: an assistant text
-                # turn (no dangling tool_use) or right after tool results.
-                await self._persist_state()
-                break
-
-            any_error = await self._execute_tool_calls(response.tool_calls)
-            last_had_tool_calls = bool(response.tool_calls)
-            self._pending_reflection = any_error
-            autonomy_action = await self._run_autonomy_round(
-                self._first_user_message() or "Continue the current task",
-                stage="round",
-            )
-            if autonomy_action is not None and autonomy_action.action == "stop":
-                # A STOP proposal is honoured gracefully: the run ends with the
-                # best final answer produced so far (never fabricated).
-                await self._emit("agent.autonomy_stop", {"stage": "round", "iteration": iteration})
-                return final_text
-            await self._maybe_inject_tool_error_guidance(any_error)
-            await self._persist_state()
-
-            if self._stop_reason is not None:
-                await self._emit("agent.error", {"reason": self._stop_reason, "iteration": iteration})
-                return final_text
-            await self._drain_inbox()
-            await self._pause_event.wait()
-            if self._cancel_event.is_set():
-                await self._emit("agent.cancelled", {"iteration": iteration})
-                return final_text
-
-            escalated = await self._maybe_escalate(
-                iteration, triggered_by_error=any_error, already_escalated=escalated
-            )
-            iteration += 1
-        else:
-            if rejected_answer is not None:
-                await self._raise_answer_not_verified(*rejected_answer)
-            logger.warning("Agent hit max_iterations=%d", self.max_iterations)
-            # Mirror the sync agent: the cap is reported on the result so a
-            # caller not subscribed to the event bus can see the loop stopped.
-            self._stop_reason = "max_iterations"
-            await self._emit(
-                "agent.error",
-                {"reason": "max_iterations", "iterations": self.max_iterations},
-            )
-        return final_text
+    async def _budget_stop_message(self) -> str | None:
+        """Check the run budget before an LLM call."""
+        return await drive_async(check_budget_step(self), self._loop_handlers())
 
     async def _maybe_inject_tool_error_guidance(self, any_error: bool) -> None:
-        """Nudge the model to change strategy after repeated tool failures.
-
-        Mirrors the sync agent: after ``consecutive_tool_error_guidance``
-        errors in a row a short user message is injected and the counter
-        resets, so guidance is re-emitted only if failures keep happening.
-        """
-        if self.consecutive_tool_error_guidance <= 0:
-            self._consecutive_tool_errors = 0
-            return
-        if not any_error:
-            self._consecutive_tool_errors = 0
-            return
-        self._consecutive_tool_errors += 1
-        if self._consecutive_tool_errors < self.consecutive_tool_error_guidance:
-            return
-        self.state.add_user_message(
-            f"You have encountered {self._consecutive_tool_errors} consecutive tool errors. "
-            "Stop repeating the same failing approach. Inspect the latest tool error and "
-            "check preconditions (file contents, paths, permissions, availability), then "
-            "change strategy: try a different tool, different arguments, or a smaller step."
-        )
-        await self._emit(
-            "agent.tool_error_guidance",
-            {"consecutive_errors": self._consecutive_tool_errors},
-        )
-        self._consecutive_tool_errors = 0
+        """Nudge the model to change strategy after repeated tool failures."""
+        await drive_async(tool_error_guidance_step(self, any_error), self._loop_handlers())
 
     async def _maybe_escalate(
         self, iteration: int, *, triggered_by_error: bool, already_escalated: bool
@@ -1020,52 +899,11 @@ class AsyncAgent(AgentLoopCommon):
 
     async def _drain_inbox(self) -> None:
         """Append queued messages at a replay-valid boundary."""
-        while True:
-            try:
-                message = self._inbox.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-            self.state.add_user_message(message)
-            await self._emit("agent.message_injected", {"message": message})
+        await drive_async(drain_inbox_step(self), self._loop_handlers())
 
     async def _maybe_compact_context(self) -> None:
-        """Compact the history before an LLM call when over the threshold.
-
-        ``should_compact``/``compact`` are synchronous and CPU-bound (token
-        estimation + message copying); a ``SummarizingContextManager`` may
-        make a blocking LLM call inside ``compact``, so the whole thing runs
-        in a worker thread to keep the event loop responsive.
-        """
-        manager = self.context_manager
-        if manager is None:
-            return
-        should = await asyncio.to_thread(
-            manager.should_compact, self.state, self.model_context_limit
-        )
-        if not should:
-            return
-        before = len(self.state.messages)
-        tokens_before = await asyncio.to_thread(manager.estimate_state_tokens, self.state)
-        started = time.perf_counter()
-        self.state = await asyncio.to_thread(manager.compact, self.state)
-        duration_ms = (time.perf_counter() - started) * 1000.0
-        after = len(self.state.messages)
-        logger.info("Context compacted: %d -> %d messages", before, after)
-        await self._emit(
-            "context.compacted",
-            {
-                "manager": type(manager).__name__,
-                "messages_before": before,
-                "messages_after": after,
-                "messages_removed": before - after,
-                "estimated_tokens_before": tokens_before,
-                "estimated_tokens_after": await asyncio.to_thread(
-                    manager.estimate_state_tokens, self.state
-                ),
-                "duration_ms": duration_ms,
-                "tool_results_truncated": getattr(manager, "_last_truncated_count", 0),
-            },
-        )
+        """Compact the history before an LLM call when over the threshold."""
+        await drive_async(compact_context_step(self), self._loop_handlers())
 
     async def _call_llm(
         self,
@@ -1073,83 +911,15 @@ class AsyncAgent(AgentLoopCommon):
         system_append: str | None = None,
         effort: Effort | None = None,
     ) -> LLMResponse:
-        """Ask the LLM for the next turn using the current history + tools.
-
-        With ``stream=True`` the client's ``chat_stream`` is consumed:
-        each text chunk is re-published as an ``agent.text_delta`` event as
-        it arrives, and the aggregated response from the final ``done``
-        event is returned, so the rest of the loop (tool calling,
-        escalation) works unchanged. A client that does not implement
-        streaming falls back to a plain ``chat`` call.
-
-        ``effort`` (from :mod:`kinetic_sdk.agent.effort`) is forwarded as the
-        ``reasoning_effort`` request option only when the model supports it —
-        mirrors the sync agent (no extra parameter for unsupporting backends).
-        """
-        if self.validate_context:
-            await self._check_context_integrity()
-        system, messages, assembly_stats = assemble_request(
-            self.state, task_append=system_append
+        """Ask the LLM for the next turn using the current history + tools."""
+        return await drive_async(
+            call_llm_step(self, stream=stream, system_append=system_append, effort=effort),
+            self._loop_handlers(),
         )
-        if assembly_stats["summary"] or assembly_stats["memory"]:
-            await self._emit("context.assembled", assembly_stats)
-        tools = self.tool_schemas() or None
-        extra_kwargs: dict[str, Any] = {}
-        if effort is not None and self._supports_effort():
-            extra_kwargs["reasoning_effort"] = effort.value
-        if not stream:
-            response = await self.llm.chat(
-                messages=messages, tools=tools, system=system, **extra_kwargs
-            )
-            await self._record_usage(response)
-            return response
-        try:
-            final: LLMResponse | None = None
-            async for event in self.llm.chat_stream(
-                messages=messages, tools=tools, system=system, **extra_kwargs
-            ):
-                if event.type == "text" and isinstance(event.delta, str):
-                    await self._emit("agent.text_delta", {"delta": event.delta})
-                elif event.type == "done" and isinstance(event.delta, LLMResponse):
-                    final = event.delta
-        except NotImplementedError:
-            logger.warning(
-                "%s does not support streaming; falling back to chat()",
-                type(self.llm).__name__,
-            )
-            response = await self.llm.chat(
-                messages=messages, tools=tools, system=system, **extra_kwargs
-            )
-            await self._record_usage(response)
-            return response
-        if final is None:
-            # Stream ended without a done event: treat as an empty end turn
-            # rather than crashing the loop.
-            final = LLMResponse(content="", stop_reason="end_turn")
-        await self._record_usage(final)
-        return final
 
     async def _check_context_integrity(self) -> list[str]:
-        """Validate conversation-history integrity before an LLM call.
-
-        Mirrors the sync agent's check — emits ``context.integrity_failed``
-        (never mutates the state) when the history violates the tool
-        call/result invariants.
-        """
-        problems = validate_state(self.state)
-        if problems:
-            self._context_integrity_failures += 1
-            redacted = [redact_secrets(problem) for problem in problems]
-            await self._emit(
-                "context.integrity_failed",
-                {
-                    "problems": redacted,
-                    "count": len(redacted),
-                    "total_failures": self._context_integrity_failures,
-                },
-            )
-            logger.warning("Context integrity check failed: %s", "; ".join(redacted))
-        return problems
+        """Validate conversation-history integrity before an LLM call."""
+        return await drive_async(check_context_integrity_step(self), self._loop_handlers())
 
     async def _check_structured(
         self, schema: dict[str, Any], text: str, retries_left: int
@@ -1504,38 +1274,29 @@ class AsyncAgent(AgentLoopCommon):
         escalated: bool,
     ) -> FinalAnswerOutcome:
         """Drive the shared acceptance step with awaitable effect handlers."""
-        gen = accept_final_answer(
-            self,
-            answer,
-            iteration=iteration,
-            verification_retries_left=verification_retries_left,
-            escalated=escalated,
+        handlers: dict[str, Callable[[Effect], Any]] = {
+            "emit": lambda effect: self._emit(effect[1], effect[2]),
+            "verify": lambda effect: self._verify_final_answer(effect[1]),
+            "verification_failed": lambda _effect: self._record_execution_feedback(
+                kind="verification_failure", verification_failed=True
+            ),
+            "escalate": lambda effect: self._maybe_escalate(
+                effect[1], triggered_by_error=True, already_escalated=escalated
+            ),
+            "raise_not_verified": lambda effect: self._raise_answer_not_verified(
+                effect[1], effect[2]
+            ),
+        }
+        return await drive_async(
+            accept_final_answer(
+                self,
+                answer,
+                iteration=iteration,
+                verification_retries_left=verification_retries_left,
+                escalated=escalated,
+            ),
+            handlers,
         )
-        value: Any = None
-        while True:
-            try:
-                effect = gen.send(value)
-            except StopIteration as stop:
-                return stop.value
-            kind = effect[0]
-            if kind == "emit":
-                await self._emit(effect[1], effect[2])
-                value = None
-            elif kind == "verify":
-                value = await self._verify_final_answer(effect[1])
-            elif kind == "verification_failed":
-                await self._record_execution_feedback(
-                    kind="verification_failure", verification_failed=True
-                )
-                value = None
-            elif kind == "escalate":
-                value = await self._maybe_escalate(
-                    effect[1], triggered_by_error=True, already_escalated=escalated
-                )
-            elif kind == "raise_not_verified":
-                await self._raise_answer_not_verified(effect[1], effect[2])
-            else:  # pragma: no cover - guards a future effect kind
-                raise RuntimeError(f"unknown loop effect: {kind!r}")
 
     async def _verify_final_answer(self, answer: str) -> tuple[bool, str]:
         """Run the synchronous verifier in a worker thread, respecting verifier_fail_closed."""
@@ -1664,152 +1425,49 @@ class AsyncAgent(AgentLoopCommon):
             logger.warning("Failed to write task checkpoint: %s", exc)
 
     async def _execute_tool_calls(self, calls: list[ToolCall]) -> bool:
-        """Execute each tool call in order and append results to the state.
-
-        Returns ``True`` if at least one tool call resulted in an error
-        (used by the escalation logic to detect a failing first turn).
-
-        When the run is cancelled mid-batch the remaining calls are NOT
-        executed, but each still gets an error ``tool_result`` appended —
-        every ``tool_use`` in the history must have its result or providers
-        reject the whole conversation on the next call.
-        """
-        if self.parallel_tool_execution and len(calls) > 1:
-            return await self._execute_tool_calls_parallel(calls)
-        any_error = False
-        for index, call in enumerate(calls):
-            if self._cancel_event.is_set():
-                result = ToolResult(error="skipped: run cancelled")
-                self.state.add_tool_result(
-                    call.id, self._tool_output_for_state(call, result), is_error=True
-                )
-                any_error = True
-                continue
-            await self._emit("agent.tool_call_started", {"name": call.name, "id": call.id})
-            try:
-                result = await self._execute_one(call)
-            except PendingConfirmationError:
-                self._pending_remaining_calls = calls[index + 1 :]
-                # The first save happens while preparing the pending call;
-                # overwrite it after recording the rest of this model batch
-                # so resumption never silently drops sibling tool calls.
-                if self.checkpoint_manager is not None:
-                    await asyncio.to_thread(self.checkpoint_manager.save, self)  # type: ignore[arg-type]
-                raise
-            any_error = any_error or result.is_error
-            await self._emit_tool_call_finished(call, result)
-            self.state.add_tool_result(
-                call.id,
-                self._tool_output_for_state(call, result),
-                is_error=result.is_error,
-            )
-        return any_error
+        """Execute each tool call in order and append results to the state."""
+        return await drive_async(execute_tool_calls_step(self, calls), self._loop_handlers())
 
     async def _execute_tool_calls_parallel(self, calls: list[ToolCall]) -> bool:
-        """Fan a multi-call batch out with ``asyncio.gather``.
+        """Fan a multi-call batch out with ``asyncio.gather`` via ``loop_steps``."""
+        return await drive_async(
+            execute_tool_calls_parallel_step(self, calls), self._loop_handlers()
+        )
 
-        Ordering guarantees, identical to the sequential path from the
-        outside: gating happens per call in order, results are finalized
-        and appended to the state in the model's original order, and every
-        event is emitted from the loop task. Only ``Tool.execute_async``
-        itself runs concurrently — a cancelled run still cannot preempt
-        in-flight executions, and skipped calls still receive their error
-        ``tool_result`` so the history stays valid.
-        """
-        early_or_skip: dict[int, ToolResult] = {}
-        skipped: set[int] = set()
-        pending: list[tuple[int, ToolCall, Tool, dict[str, Any]]] = []
-
-        for i, call in enumerate(calls):
-            if self._cancel_event.is_set():
-                early_or_skip[i] = ToolResult(error="skipped: run cancelled")
-                skipped.add(i)
-                continue
-            await self._emit("agent.tool_call_started", {"name": call.name, "id": call.id})
-            try:
-                tool, arguments, early = await self._prepare_call(call)
-            except PendingConfirmationError:
-                # Gating deliberately precedes concurrent dispatch.  Complete
-                # and record calls that have passed it before pausing, then
-                # checkpoint the pending call plus the unprocessed suffix so
-                # every tool_use has exactly one tool_result after resume.
-                await self._dispatch_and_record(calls[:i], pending, early_or_skip, skipped)
-                self._pending_remaining_calls = calls[i:]
-                await self._save_pending_confirmation_checkpoint()
-                raise
-            if early is not None:
-                early_or_skip[i] = early
-            else:
-                if tool is None:  # pragma: no cover - _prepare_call guarantees it
-                    raise RuntimeError("internal invariant: prepared call without a tool")
-                pending.append((i, call, tool, arguments))
-
-        # Enforce thread_safe contract when parallel execution is enabled.
-        # Tools with thread_safe=False and mutable state must either:
-        # - implement clone_for_subagent() so each sub-agent gets its own instance
-        # - or be declared thread_safe=True after careful review
-        if self.parallel_tool_execution:
-            enforce_parallel_thread_safety(tool for _, _, tool, _ in pending)
-
-        return await self._dispatch_and_record(calls, pending, early_or_skip, skipped)
-
-    async def _dispatch_and_record(
+    async def _dispatch_parallel_calls(
         self,
-        calls: list[ToolCall],
         pending: list[tuple[int, ToolCall, Tool, dict[str, Any]]],
-        early_or_skip: dict[int, ToolResult],
-        skipped: set[int],
-    ) -> bool:
-        """Run already-gated calls and record their results in call order."""
-        any_error = False
+    ) -> tuple[dict[int, ToolResult], dict[int, dict[str, Any]]]:
+        """Run already-gated calls concurrently within ``_tool_slots``."""
         executed: dict[int, ToolResult] = {}
         executed_args: dict[int, dict[str, Any]] = {}
-        if pending:
-            # Bounded fan-out mirroring the sync agent: at most the first
-            # ``_tool_slots`` calls run concurrently; the overflow gets an
-            # immediate "capacity exhausted" error result, so a huge batch
-            # can never launch unbounded work.
-            to_run: list[tuple[int, ToolCall, Tool, dict[str, Any]]] = []
-            for i, call, tool, arguments in pending:
-                executed_args[i] = arguments
-                if self._tool_slots.acquire(blocking=False):
-                    self._journal_tool_requested(call)
-                    to_run.append((i, call, tool, arguments))
-                else:
-                    executed[i] = ToolResult(error="tool execution capacity exhausted")
+        # Bounded fan-out mirroring the sync agent: at most the first
+        # ``_tool_slots`` calls run concurrently; the overflow gets an
+        # immediate "capacity exhausted" error result, so a huge batch
+        # can never launch unbounded work.
+        to_run: list[tuple[int, ToolCall, Tool, dict[str, Any]]] = []
+        for i, call, tool, arguments in pending:
+            executed_args[i] = arguments
+            if self._tool_slots.acquire(blocking=False):
+                self._journal_tool_requested(call)
+                to_run.append((i, call, tool, arguments))
+            else:
+                executed[i] = ToolResult(error="tool execution capacity exhausted")
 
-            async def _run(i: int, call: ToolCall, tool: Tool, arguments: dict[str, Any]) -> None:
-                try:
-                    executed[i] = await self._run_tool(tool, arguments)
-                except Exception as exc:  # noqa: BLE001 - surface as tool error
-                    logger.exception("Tool %s raised", call.name)
-                    executed[i] = ToolResult(error=f"{type(exc).__name__}: {exc}")
-                finally:
-                    self._tool_slots.release()
+        async def _run(i: int, call: ToolCall, tool: Tool, arguments: dict[str, Any]) -> None:
+            try:
+                executed[i] = await self._run_tool(tool, arguments)
+            except Exception as exc:  # noqa: BLE001 - surface as tool error
+                logger.exception("Tool %s raised", call.name)
+                executed[i] = ToolResult(error=f"{type(exc).__name__}: {exc}")
+            finally:
+                self._tool_slots.release()
 
-            if to_run:
-                await asyncio.gather(
-                    *(_run(i, call, tool, arguments) for (i, call, tool, arguments) in to_run)
-                )
-
-        for i, call in enumerate(calls):
-            if i in early_or_skip:
-                result = early_or_skip[i]
-                any_error = any_error or result.is_error
-                if i not in skipped:
-                    await self._emit_tool_call_finished(call, result)
-                self.state.add_tool_result(
-                    call.id, self._tool_output_for_state(call, result), is_error=result.is_error
-                )
-                continue
-            result = await self._retry_transient_tool(call, self._tools[call.name], executed_args[i], executed[i])
-            any_error = any_error or result.is_error
-            await self._finalize_call(call, executed_args[i], result)
-            await self._emit_tool_call_finished(call, result)
-            self.state.add_tool_result(
-                call.id, self._tool_output_for_state(call, result), is_error=result.is_error
+        if to_run:
+            await asyncio.gather(
+                *(_run(i, call, tool, arguments) for (i, call, tool, arguments) in to_run)
             )
-        return any_error
+        return executed, executed_args
 
     async def _save_pending_confirmation_checkpoint(self) -> None:
         """Refresh a checkpoint after parallel batch bookkeeping is complete."""

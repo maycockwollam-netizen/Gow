@@ -5,11 +5,11 @@ Swap MockLLMClient for LiteLLMClient(model="...") to hit a real provider.
 
 from kinetic_sdk.agent.agent import Agent
 from kinetic_sdk.memory import InMemoryMemory, MemoryTool
-from kinetic_sdk.observability import ConsoleObservabilityLogger, RunTrace
+from kinetic_sdk.observability import RunTrace
+from kinetic_sdk.observability.logger import InMemoryObservabilityLogger
 from kinetic_sdk.security.policy import AllowListPolicy
 from kinetic_sdk.terminal import TerminalTool
 from kinetic_sdk.testing import MockLLMClient, text_response, tool_response
-from kinetic_sdk.observability.logger import InMemoryObservabilityLogger
 
 # 1) A scripted LLM so the example runs offline: turn 1 runs a shell
 #    command, turn 2 answers with the result.
