@@ -28,6 +28,32 @@ from urllib.parse import urlsplit
 
 from kinetic_sdk.workspace.base import CommandResult, WorkspaceBase, WorkspaceError
 
+DEFAULT_MAX_RESPONSE_BYTES = 16 * 1024 * 1024
+
+
+class _NoCrossOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block cross-origin redirects so Bearer tokens never leak to third-party hosts."""
+
+    def __init__(self, expected_origin: tuple[str, str, int]) -> None:
+        self._expected_origin = expected_origin
+
+    @staticmethod
+    def _origin_of(url: str) -> tuple[str, str, int]:
+        parts = urlsplit(url)
+        scheme = parts.scheme.lower()
+        host = (parts.hostname or "").lower()
+        port = parts.port or (443 if scheme == "https" else 80)
+        return scheme, host, port
+
+    def redirect_request(  # type: ignore[override]
+        self, req: urllib.request.Request, fp: object, code: int, msg: str, headers: object, newurl: str
+    ) -> urllib.request.Request | None:
+        if self._origin_of(newurl) != self._expected_origin:
+            raise WorkspaceError(
+                f"refusing cross-origin redirect ({code}) from RemoteAPIWorkspace to {newurl!r}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)  # type: ignore[arg-type]
+
 
 class RemoteAPIWorkspace(WorkspaceBase):
     """A workspace whose operations are proxied to a remote agent-server.
@@ -39,6 +65,7 @@ class RemoteAPIWorkspace(WorkspaceBase):
             correct sandbox/session (sent as ``workspace_id`` in every call).
         token: Optional bearer token, sent as ``Authorization: Bearer <token>``.
         timeout: Default HTTP request timeout in seconds.
+        max_response_bytes: Maximum bytes accepted from a single HTTP response.
     """
 
     def __init__(
@@ -49,6 +76,7 @@ class RemoteAPIWorkspace(WorkspaceBase):
         token: str | None = None,
         timeout: float = 30.0,
         allow_http: bool = False,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
     ) -> None:
         if not base_url:
             raise ValueError("base_url must be non-empty")
@@ -57,6 +85,8 @@ class RemoteAPIWorkspace(WorkspaceBase):
         self._workspace_id = workspace_id
         self._token = token
         self._http_timeout = timeout
+        self._max_response_bytes = max(1024, int(max_response_bytes))
+        self._expected_origin = _NoCrossOriginRedirectHandler._origin_of(self._base_url)
 
     @property
     def root_path(self) -> str:
@@ -99,13 +129,20 @@ class RemoteAPIWorkspace(WorkspaceBase):
         )
         if self._token:
             req.add_header("Authorization", f"Bearer {self._token}")
+        opener = urllib.request.build_opener(
+            _NoCrossOriginRedirectHandler(self._expected_origin)
+        )
         try:
-            with urllib.request.urlopen(
+            with opener.open(
                 req, timeout=timeout or self._http_timeout
             ) as response:
-                raw = response.read()
+                raw = response.read(self._max_response_bytes + 1)
+                if len(raw) > self._max_response_bytes:
+                    raise WorkspaceError(
+                        f"remote workspace response exceeded {self._max_response_bytes} bytes"
+                    )
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
+            detail = exc.read(4096).decode("utf-8", errors="replace")
             if exc.code == 404:
                 raise FileNotFoundError(detail) from exc
             raise WorkspaceError(f"remote workspace error ({exc.code}): {detail}") from exc

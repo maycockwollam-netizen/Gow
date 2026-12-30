@@ -26,8 +26,8 @@ from kinetic_sdk.files import FileTool, GlobTool, GrepTool
 from kinetic_sdk.git import GitTool
 from kinetic_sdk.llm import LiteLLMClient, LLMClient
 from kinetic_sdk.memory import JsonFileMemory, MemoryTool
-from kinetic_sdk.security import AllowListPolicy
-from kinetic_sdk.server import SettingsStore
+from kinetic_sdk.security import redact_secrets
+from kinetic_sdk.server import SettingsStore, WebServerPermissionPolicy
 from kinetic_sdk.subagent import DelegateTool, SubagentSpec
 from kinetic_sdk.web import WebFetchTool
 from kinetic_sdk.workspace import LocalWorkspace
@@ -53,8 +53,9 @@ DEFAULT_SUBAGENTS: list[SubagentSpec] = [
     ),
 ]
 
-# Conversation history keyed by Telegram chat_id
+# Conversation history and per-chat execution locks keyed by Telegram chat_id
 CHAT_STATES: Dict[int, ConversationState] = {}
+CHAT_LOCKS: Dict[int, asyncio.Lock] = {}
 
 
 @dataclass
@@ -166,7 +167,12 @@ def build_agent(
         llm=client,
         tools=tools,
         state=state,
-        permission_policy=AllowListPolicy(always_allow=[t.name for t in tools]),
+        permission_policy=WebServerPermissionPolicy(
+            mode="build",
+            policy="auto",
+            allowed_tools={t.name for t in tools},
+            security_analyzer="llm_risk",
+        ),
     )
     delegate_tool.bind(agent)
     return agent
@@ -176,6 +182,14 @@ def get_state(chat_id: int) -> ConversationState:
     if chat_id not in CHAT_STATES:
         CHAT_STATES[chat_id] = ConversationState()
     return CHAT_STATES[chat_id]
+
+
+def get_chat_lock(chat_id: int) -> asyncio.Lock:
+    lock = CHAT_LOCKS.get(chat_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        CHAT_LOCKS[chat_id] = lock
+    return lock
 
 
 def split_message(text: str, limit: int = MAX_TG_LEN) -> list[str]:
@@ -228,7 +242,8 @@ def main() -> None:
     async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not is_allowed(update) or not update.effective_chat or not update.message:
             return
-        CHAT_STATES[update.effective_chat.id] = ConversationState()
+        async with get_chat_lock(update.effective_chat.id):
+            CHAT_STATES[update.effective_chat.id] = ConversationState()
         await update.message.reply_text("Đã reset phiên chat.")
 
     async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -238,13 +253,15 @@ def main() -> None:
         user_text = update.message.text
         status_msg = await update.message.reply_text("Đang xử lý...")
 
-        try:
-            agent = build_agent(get_state(chat_id), cfg)
-            result = await asyncio.to_thread(agent.run, user_text)
-            output = getattr(result, "final_message", None) or str(result)
-        except Exception as exc:  # noqa: BLE001
-            output = f"Lỗi khi chạy agent: {exc}"
+        async with get_chat_lock(chat_id):
+            try:
+                agent = build_agent(get_state(chat_id), cfg)
+                result = await asyncio.to_thread(agent.run, user_text)
+                output = getattr(result, "final_message", None) or str(result)
+            except Exception as exc:  # noqa: BLE001
+                output = f"Lỗi khi chạy agent: {exc}"
 
+        output = redact_secrets(output)
         chunks = split_message(output)
         await status_msg.edit_text(chunks[0])
         for chunk in chunks[1:]:

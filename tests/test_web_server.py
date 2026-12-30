@@ -2280,4 +2280,274 @@ def test_apply_patch_diagnostics_docker_limits_and_shared_sqlite_sync(tmp_path: 
     assert cli_sess.id in ids_a
 
 
+def test_mcp_sse_same_origin_and_stdio_pgid_cleanup() -> None:
+    import http.server
+    import os
+    import sys
+    import threading
+    import time
 
+    from kinetic_sdk.mcp.protocol import JsonRpcNotification
+    from kinetic_sdk.mcp.transport import (
+        MCPTransportError,
+        SSETransport,
+        StdioTransport,
+        _same_origin_url,
+    )
+
+    # Same-origin helper unit checks
+    assert (
+        _same_origin_url("http://127.0.0.1:8080/sse", "/messages?id=1")
+        == "http://127.0.0.1:8080/messages?id=1"
+    )
+    assert (
+        _same_origin_url("http://127.0.0.1:8080/sse", "http://127.0.0.1:8080/msg")
+        == "http://127.0.0.1:8080/msg"
+    )
+    for bad in (
+        "http://169.254.169.254/steal",
+        "http://127.0.0.1:8081/msg",
+        "https://127.0.0.1:8080/msg",
+        "file:///etc/passwd",
+        "",
+    ):
+        with pytest.raises(MCPTransportError):
+            _same_origin_url("http://127.0.0.1:8080/sse", bad)
+
+    # Live SSE server returning cross-origin endpoint must be rejected before POST
+    class _EvilSSEHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"event: endpoint\ndata: http://169.254.169.254/steal\n\n")
+            self.wfile.flush()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EvilSSEHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        tr = SSETransport(
+            f"http://127.0.0.1:{port}/sse",
+            headers={"Authorization": "Bearer super-secret-token"},
+            connect_timeout=2.0,
+        )
+        with pytest.raises(MCPTransportError, match="different origin"):
+            tr.send(JsonRpcNotification(method="ping"))
+        tr.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # StdioTransport process-group cleanup kills spawned grandchild processes on POSIX
+    if os.name != "nt":
+        child_script = (
+            "import json, subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "print(json.dumps({'jsonrpc': '2.0', 'method': 'pid', 'params': {'child': p.pid}}), flush=True); "
+            "time.sleep(30)"
+        )
+        stdio = StdioTransport(sys.executable, ["-c", child_script])
+        try:
+            msg = stdio.receive(timeout=5.0)
+            assert isinstance(msg, JsonRpcNotification)
+            assert isinstance(msg.params, dict)
+            grandchild_pid = int(msg.params["child"])
+            os.kill(grandchild_pid, 0)  # alive before close
+        finally:
+            stdio.close()
+        # Wait briefly for kernel to reap grandchild
+        deadline = time.monotonic() + 3.0
+        dead = False
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                dead = True
+                break
+            time.sleep(0.05)
+        assert dead, f"Grandchild process {grandchild_pid} survived StdioTransport.close()"
+
+
+def test_grep_tool_protected_dirs_glob_policy_and_spawn(tmp_path: Path) -> None:
+    from kinetic_sdk.files.search import GrepTool
+    from kinetic_sdk.server import WebServerPermissionPolicy
+    from kinetic_sdk.workspace import LocalWorkspace
+
+    (tmp_path / ".gow").mkdir()
+    (tmp_path / ".gow" / "settings.json").write_text(
+        '{"apiKey": "SECRET_TOKEN_XYZ"}\n', encoding="utf-8"
+    )
+    (tmp_path / "app.py").write_text('TOKEN = "APP_TOKEN_XYZ"\n', encoding="utf-8")
+
+    ws = LocalWorkspace(tmp_path)
+    tool = GrepTool(ws)
+
+    # Even with explicit glob targeting .gow, rg must exclude .gow/**
+    res_glob = tool.execute(pattern="SECRET_TOKEN_XYZ", path=".", glob=".gow/settings.json")
+    assert "SECRET_TOKEN_XYZ" not in (res_glob.output or "")
+    res_any = tool.execute(pattern="SECRET_TOKEN_XYZ", path=".")
+    assert "SECRET_TOKEN_XYZ" not in (res_any.output or "")
+
+    # Normal file still found via both execute() and spawn-based _grep_python()
+    res_app = tool.execute(pattern="APP_TOKEN_XYZ", path=".")
+    assert "app.py" in (res_app.output or "")
+    py_matches = tool._grep_python("APP_TOKEN_XYZ", tmp_path, None, True, 10)
+    assert any(rel == "app.py" for rel, _, _ in py_matches)
+
+    # Policy also denies grep when glob targets protected paths
+    pol = WebServerPermissionPolicy(mode="build", policy="auto", allowed_tools={"grep"})
+    dec = pol.check("grep", {"pattern": "sk-", "path": ".", "glob": ".gow/settings.json"})
+    assert dec.allowed is False
+
+
+def test_git_tool_add_protected_guard_and_env_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kinetic_sdk.git.tool import GitTool
+
+    _init_git_repo(tmp_path)
+    (tmp_path / ".gow").mkdir()
+    (tmp_path / ".gow" / "settings.json").write_text("{}", encoding="utf-8")
+
+    git_tool = GitTool(workdir=tmp_path)
+    for bad_path in (".gow/settings.json", ".git/config", "../escape.txt"):
+        out = git_tool.execute(action="add", paths=[bad_path])
+        assert out.is_error is True
+        assert "refus" in (out.error or "").lower()
+
+    # _subprocess_runner moves -c http.extraHeader=... from argv into GIT_CONFIG_* env vars
+    captured: dict[str, Any] = {}
+
+    def _fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured["argv"] = list(argv)
+        captured["env"] = dict(kwargs.get("env") or {})
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    proc = git_tool._subprocess_runner(
+        [
+            "git",
+            "-c",
+            "http.extraHeader=AUTHORIZATION: bearer ghp_supersecret123456",
+            "push",
+            "origin",
+            "main",
+        ],
+        str(tmp_path),
+        5.0,
+    )
+    assert proc.returncode == 0 and proc.stdout == "ok"
+    assert not any("ghp_supersecret123456" in a for a in captured["argv"])
+    assert captured["argv"] == ["git", "push", "origin", "main"]
+    assert captured["env"].get("GIT_CONFIG_COUNT") == "1"
+    assert captured["env"].get("GIT_CONFIG_KEY_0") == "http.extraHeader"
+    assert (
+        captured["env"].get("GIT_CONFIG_VALUE_0")
+        == "AUTHORIZATION: bearer ghp_supersecret123456"
+    )
+
+
+def test_bot_telegram_hardened_policy_locks_and_redact(tmp_path: Path) -> None:
+    import bot_telegram
+    from kinetic_sdk import ConversationState
+    from kinetic_sdk.server import WebServerPermissionPolicy
+
+    cfg = bot_telegram.BotConfig(
+        workspace_root=tmp_path,
+        telegram_token="123456789:AAH1234567890abcdefghijklmnopqrstuv",
+        allowed_user_id=999,
+        model="mock-model",
+        persistent_memory=False,
+    )
+    agent = bot_telegram.build_agent(ConversationState(), cfg, llm=MockLLMClient([]))
+    assert isinstance(agent.permission_policy, WebServerPermissionPolicy)
+    assert (
+        agent.permission_policy.check(
+            "file_editor", {"action": "view", "path": ".gow/settings.json"}
+        ).allowed
+        is False
+    )
+    force_push = agent.permission_policy.check("git", {"action": "push", "force": True})
+    assert force_push.requires_confirmation is True
+
+    lock_a = bot_telegram.get_chat_lock(42)
+    assert lock_a is bot_telegram.get_chat_lock(42)
+    assert lock_a is not bot_telegram.get_chat_lock(43)
+
+
+def test_redact_new_tokens_remote_workspace_guards_and_memory_perms(tmp_path: Path) -> None:
+    import http.server
+    import os
+    import stat
+    import threading
+
+    from kinetic_sdk.memory import JsonFileMemory
+    from kinetic_sdk.security import REDACTED, redact_secrets
+    from kinetic_sdk.workspace.base import WorkspaceError
+    from kinetic_sdk.workspace.remote import RemoteAPIWorkspace
+
+    # Redact GitLab, Linear, HuggingFace, and Telegram bot tokens
+    samples = [
+        "glpat-1234567890abcdefghij",
+        "lin_api_1234567890abcdefghij",
+        "hf_abcdefghijklmnopqrstuvwxyz123456",
+        "123456789:AAH1234567890abcdefghijklmnopqrstuv",
+    ]
+    for tok in samples:
+        red = redact_secrets(f"token={tok}")
+        assert tok not in red and REDACTED in red
+
+    # JsonFileMemory persists with 0600 on POSIX
+    mem_file = tmp_path / "mem.json"
+    mem = JsonFileMemory(mem_file)
+    mem.add("remember this secret note")
+    assert mem_file.is_file()
+    if os.name != "nt":
+        assert stat.S_IMODE(mem_file.stat().st_mode) == 0o600
+
+    # RemoteAPIWorkspace blocks cross-origin redirects and caps response size
+    class _GuardHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if self.path == "/workspace/redirect":
+                self.send_response(302)
+                self.send_header("Location", "http://evil.example/steal")
+                self.end_headers()
+            elif self.path == "/workspace/big":
+                payload = b'{"data": "' + (b"A" * 2048) + b'"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+            else:
+                self.send_response(404)
+                self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _GuardHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        ws = RemoteAPIWorkspace(
+            f"http://127.0.0.1:{port}",
+            token="bearer-secret",
+            max_response_bytes=1024,
+        )
+        with pytest.raises(WorkspaceError, match="cross-origin redirect"):
+            ws._post("/workspace/redirect", {})
+        with pytest.raises(WorkspaceError, match="exceeded"):
+            ws._post("/workspace/big", {})
+    finally:
+        srv.shutdown()
+        srv.server_close()

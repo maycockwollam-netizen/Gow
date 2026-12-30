@@ -204,7 +204,20 @@ class GrepTool(_WorkspaceSearchTool):
         return ToolResult(output=rendered or "(no matches)", metadata=metadata)
 
     def _grep_rg(self, pattern: str, root: Path, glob: str | None, case_sensitive: bool, limit: int) -> list[Any]:
-        command = ["rg", "--with-filename", "--line-number", "--no-heading", "--color", "never"]
+        command = [
+            "rg",
+            "--with-filename",
+            "--line-number",
+            "--no-heading",
+            "--color",
+            "never",
+            "--glob",
+            "!.gow/**",
+            "--glob",
+            "!.git/**",
+            "--glob",
+            "!.kinetic/**",
+        ]
         if not case_sensitive:
             command.append("--ignore-case")
         if glob:
@@ -254,14 +267,27 @@ class GrepTool(_WorkspaceSearchTool):
                     break
         finally:
             if process.poll() is None:
-                os.killpg(process.pid, signal.SIGTERM)
-            returncode = process.wait()
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except OSError:
+                    process.terminate()
+            try:
+                returncode = process.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except OSError:
+                    process.kill()
+                try:
+                    returncode = process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    returncode = -signal.SIGKILL
             if process.stdout is not None:
                 try:
                     process.stdout.close()
                 except (OSError, ValueError):
                     pass
-        if returncode not in (0, 1, -signal.SIGTERM):
+        if returncode not in (0, 1, -signal.SIGTERM, -signal.SIGKILL):
             raise WorkspaceError("ripgrep failed")
         return matches
 
@@ -276,18 +302,31 @@ class GrepTool(_WorkspaceSearchTool):
         return matches
 
     def _grep_python(self, pattern: str, root: Path, glob: str | None, case_sensitive: bool, limit: int) -> list[Any]:
-        result_queue: multiprocessing.queues.Queue[Any] = multiprocessing.Queue(maxsize=1)
-        worker = multiprocessing.Process(target=_python_grep_worker, args=(result_queue, str(root), pattern, glob, case_sensitive, limit))
+        ctx = multiprocessing.get_context("spawn")
+        result_queue: Any = ctx.Queue(maxsize=1)
+        worker = ctx.Process(
+            target=_python_grep_worker,
+            args=(result_queue, str(root), pattern, glob, case_sensitive, limit),
+        )
         worker.start()
-        worker.join(self.SEARCH_TIMEOUT_SECONDS)
-        if worker.is_alive():
-            worker.terminate()
-            worker.join()
-            raise _SearchTimeoutError("Python regex exceeded its deadline")
         try:
-            status, payload = result_queue.get_nowait()
-        except queue.Empty:
-            raise WorkspaceError("Python search worker exited without a result") from None
+            worker.join(self.SEARCH_TIMEOUT_SECONDS)
+            if worker.is_alive():
+                worker.terminate()
+                worker.join(timeout=2.0)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(timeout=2.0)
+                raise _SearchTimeoutError("Python regex exceeded its deadline")
+            try:
+                status, payload = result_queue.get_nowait()
+            except queue.Empty:
+                raise WorkspaceError("Python search worker exited without a result") from None
+        finally:
+            try:
+                result_queue.close()
+            except Exception:  # noqa: BLE001
+                pass
         if status == "error":
             raise WorkspaceError(str(payload))
         matches: list[Any] = []

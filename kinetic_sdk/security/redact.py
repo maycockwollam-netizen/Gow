@@ -18,10 +18,15 @@ from typing import Any
 REDACTED = "[REDACTED]"
 
 #: Well-known credential prefixes: GitHub tokens (ghp_/ghu_/gho_/ghs_/ghr_/
-#: github_pat_), sk-* style API keys, AWS access key IDs.
+#: github_pat_), GitLab (glpat-), Linear (lin_api_), HuggingFace (hf_),
+#: Telegram bot tokens, sk-* style API keys, and AWS access key IDs.
 _KNOWN_TOKEN_RE = re.compile(
     r"\b(?:ghp|ghu|gho|ghs|ghr)_[A-Za-z0-9]{20,}"
     r"|github_pat_[A-Za-z0-9_]{20,}"
+    r"|\bglpat-[A-Za-z0-9_\-]{20,}"
+    r"|\blin_api_[A-Za-z0-9]{20,}"
+    r"|\bhf_[A-Za-z0-9]{20,}"
+    r"|\b\d{8,10}:[A-Za-z0-9_\-]{35}\b"
     r"|\bsk-[A-Za-z0-9_\-]{20,}"
     r"|\bAKIA[0-9A-Z]{16}\b"
 )

@@ -152,7 +152,7 @@ def _is_protected_workspace_path(raw_path: str) -> bool:
 def _touches_protected_path(tool_name: str, tool_input: dict[str, Any]) -> str | None:
     """Return offending path if an agent tool targets ``.gow``, ``.git``, or ``.kinetic``."""
     if tool_name in ("file_editor", "write_file", "glob", "grep"):
-        for key in ("path", "file_path", "target_file", "directory", "pattern"):
+        for key in ("path", "file_path", "target_file", "directory", "pattern", "glob"):
             val = str(tool_input.get(key) or "").strip()
             if val and _is_protected_workspace_path(val):
                 return val

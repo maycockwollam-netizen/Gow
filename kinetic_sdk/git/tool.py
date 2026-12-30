@@ -241,8 +241,17 @@ class GitTool(Tool):
     def _action_add(self, paths: list[str]) -> ToolResult:
         if not paths:
             return ToolResult(error="git add requires a non-empty 'paths' list")
+        clean_paths: list[str] = []
+        for raw_p in paths:
+            p = str(raw_p)
+            parts = [part for part in p.replace("\\", "/").split("/") if part not in ("", ".")]
+            if ".." in parts or any(part in (".gow", ".git", ".kinetic") for part in parts):
+                return ToolResult(
+                    error=f"git add refused protected or traversal path: {p!r}"
+                )
+            clean_paths.append(p)
         # "--" terminates option parsing: even a path like "-f" stays a path.
-        return self._run_git(["add", "--", *[str(p) for p in paths]])
+        return self._run_git(["add", "--", *clean_paths])
 
     def _action_commit(self, message: str) -> ToolResult:
         if not isinstance(message, str) or not message.strip():
@@ -330,9 +339,34 @@ class GitTool(Tool):
 
     @staticmethod
     def _subprocess_runner(argv: list[str], cwd: str, timeout: float) -> subprocess.CompletedProcess[str]:
+        """Run real git subprocess while moving secret ``http.extraHeader`` off argv into env."""
+        clean_argv: list[str] = []
+        extra_configs: list[tuple[str, str]] = []
+        i = 0
+        while i < len(argv):
+            if (
+                argv[i] == "-c"
+                and i + 1 < len(argv)
+                and argv[i + 1].startswith("http.extraHeader=")
+            ):
+                extra_configs.append(("http.extraHeader", argv[i + 1].split("=", 1)[1]))
+                i += 2
+                continue
+            clean_argv.append(argv[i])
+            i += 1
+        env: dict[str, str] | None = None
+        if extra_configs:
+            env = dict(os.environ)
+            base_count = int(env.get("GIT_CONFIG_COUNT") or "0")
+            for offset, (key, value) in enumerate(extra_configs):
+                idx = base_count + offset
+                env[f"GIT_CONFIG_KEY_{idx}"] = key
+                env[f"GIT_CONFIG_VALUE_{idx}"] = value
+            env["GIT_CONFIG_COUNT"] = str(base_count + len(extra_configs))
         return subprocess.run(
-            argv,
+            clean_argv,
             cwd=cwd,
+            env=env,
             capture_output=True,
             text=True,
             timeout=timeout,

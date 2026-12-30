@@ -111,6 +111,10 @@ class JsonFileMemory(InMemoryMemory):
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False)
+            try:
+                os.chmod(tmp_name, 0o600)
+            except OSError:
+                pass
             os.replace(tmp_name, self.path)
         except BaseException:
             try:

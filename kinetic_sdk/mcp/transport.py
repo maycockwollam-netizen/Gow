@@ -26,13 +26,15 @@ though pipes are blocking; SSE reads set the socket timeout per read.
 from __future__ import annotations
 
 import http.client
+import os
 import queue
+import signal
 import subprocess
 import sys
 import threading
 from abc import ABC, abstractmethod
 from collections import deque
-from typing import BinaryIO, Callable
+from typing import Any, BinaryIO, Callable
 from urllib.parse import urljoin, urlsplit
 
 from kinetic_sdk.mcp.protocol import (
@@ -96,13 +98,15 @@ ProcessFactory = Callable[[list[str], "dict[str, str] | None"], "subprocess.Pope
 def _default_process_factory(
     argv: list[str], env: dict[str, str] | None
 ) -> "subprocess.Popen[bytes]":
-    return subprocess.Popen(
-        argv,
-        env=env,  # None -> child inherits os.environ (Popen default)
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    kwargs: dict[str, Any] = {
+        "env": env,  # None -> child inherits os.environ (Popen default)
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+    }
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(argv, **kwargs)
 
 
 class _StreamEnd:
@@ -300,11 +304,31 @@ class StdioTransport(Transport):
         except Exception:  # noqa: BLE001 - child may already be gone
             pass
         if self._proc.poll() is None:
-            self._proc.terminate()
+            pgid: int | None = None
+            if os.name != "nt":
+                pid = getattr(self._proc, "pid", None)
+                if isinstance(pid, int) and pid > 0:
+                    try:
+                        pgid = os.getpgid(pid)
+                    except OSError:
+                        pgid = None
+            if pgid is not None and pgid != os.getpgrp():
+                try:
+                    os.killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    self._proc.terminate()
+            else:
+                self._proc.terminate()
             try:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                self._proc.kill()
+                if pgid is not None and pgid != os.getpgrp():
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except OSError:
+                        self._proc.kill()
+                else:
+                    self._proc.kill()
                 try:
                     self._proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:  # pragma: no cover - defensive
@@ -320,6 +344,44 @@ class StdioTransport(Transport):
 # ---------------------------------------------------------------------------
 # HTTP/SSE
 # ---------------------------------------------------------------------------
+
+
+def _effective_port(scheme: str, port: int | None) -> int:
+    if port is not None:
+        return port
+    return 443 if scheme == "https" else 80
+
+
+def _same_origin_url(base_url: str, raw_target: str) -> str:
+    """Resolve an SSE ``endpoint`` target and verify it stays on the same origin."""
+    target = raw_target.strip()
+    if not target:
+        raise MCPTransportError("SSE server sent an empty 'endpoint' URL")
+    resolved = urljoin(base_url, target)
+    base_parts = urlsplit(base_url)
+    target_parts = urlsplit(resolved)
+    base_scheme = base_parts.scheme.lower()
+    target_scheme = target_parts.scheme.lower()
+    if target_scheme not in ("http", "https") or not target_parts.hostname:
+        raise MCPTransportError(
+            f"SSE server sent invalid endpoint URL: {raw_target!r}"
+        )
+    base_origin = (
+        base_scheme,
+        (base_parts.hostname or "").lower(),
+        _effective_port(base_scheme, base_parts.port),
+    )
+    target_origin = (
+        target_scheme,
+        target_parts.hostname.lower(),
+        _effective_port(target_scheme, target_parts.port),
+    )
+    if target_origin != base_origin:
+        raise MCPTransportError(
+            f"SSE server redirected message endpoint to a different origin "
+            f"({resolved!r} vs {base_url!r})"
+        )
+    return resolved
 
 
 class SSETransport(Transport):
@@ -402,7 +464,11 @@ class SSETransport(Transport):
             raise MCPTransportError(
                 f"SSE server did not send an 'endpoint' event first (got event={event!r})"
             )
-        self._post_url = urljoin(self._url, data)
+        try:
+            self._post_url = _same_origin_url(self._url, data)
+        except MCPTransportError:
+            self.close()
+            raise
 
     def _read_event(self, timeout: float) -> tuple[str | None, str]:
         """Read one SSE event; returns (event_type, data)."""
@@ -485,8 +551,8 @@ class SSETransport(Transport):
         deadline = timeout if timeout is not None else self._read_timeout
         while True:
             event, data = self._read_event(deadline)
-            if event == "endpoint":  # re-announced endpoint; adopt it
-                self._post_url = urljoin(self._url, data)
+            if event == "endpoint":  # re-announced endpoint; adopt it if same-origin
+                self._post_url = _same_origin_url(self._url, data)
                 continue
             if event != "message":
                 continue  # unknown event types are ignored per SSE rules
