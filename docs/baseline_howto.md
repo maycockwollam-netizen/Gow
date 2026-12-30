@@ -12,8 +12,10 @@
 
 ```bash
 MODEL='provider/model' API_KEY="$YOUR_KEY" PROFILE=real RUNS=3 \
-  BENCH_REAL_RUNNER=/duong/dan/adapter scripts/run_baseline.sh
+  BENCH_REAL_RUNNER=scripts/bench_real_runner.py scripts/run_baseline.sh
 ```
+
+Runner mặc định `scripts/bench_real_runner.py` bọc `kpi_sdk.bench.real_runner.run_real_task()`, chạy `Agent` trong workspace cô lập, kiểm tra `forbidden_paths`, ghi dòng `BENCH_METRICS: {...}` (gồm `cost_usd` & `usage`), và trả đúng mã thoát `0` / `1` / `2`.
 
 Kết quả được ghi tại `benchmarks/baselines/<model>_<ngày>/results.json` và `report.md`. Tạo bản rút gọn dùng cho CI gate:
 

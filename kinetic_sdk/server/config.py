@@ -12,6 +12,7 @@ def _default_static_dir(workspace_root: Path) -> Path | None:
     candidates = [
         workspace_root / "web_ui",
         Path(__file__).resolve().parents[2] / "web_ui",
+        Path(__file__).resolve().parent / "static",
     ]
     for path in candidates:
         if (path / "index.html").is_file():

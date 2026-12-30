@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import (
+    Depends,
+    FastAPI,
+    HTTPException,
+    Query,
+    Request,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -17,6 +26,7 @@ from kinetic_sdk import __version__
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
+from kinetic_sdk.server.pty_terminal import PtySession
 from kinetic_sdk.server.session_manager import (
     LLMFactory,
     SessionManager,
@@ -25,13 +35,17 @@ from kinetic_sdk.server.session_manager import (
 from kinetic_sdk.server.settings_store import SettingsStore
 from kinetic_sdk.server.workspace_ops import (
     PathTraversalError,
+    checkout_git_branch,
     commit_workspace_changes,
     get_git_diffs,
     get_workspace_info,
+    list_git_branches,
     list_workspace_files,
+    push_workspace_changes,
     read_workspace_file,
     revert_workspace_file,
     run_terminal_command,
+    stage_workspace_files,
     write_workspace_file,
 )
 
@@ -86,6 +100,21 @@ class GitRevertRequest(BaseModel):
 class GitCommitRequest(BaseModel):
     message: str = Field(..., min_length=1)
     files: list[str] | None = None
+
+
+class GitStageRequest(BaseModel):
+    paths: list[str] = Field(..., min_length=1)
+    unstage: bool = False
+
+
+class GitCheckoutRequest(BaseModel):
+    branch: str = Field(..., min_length=1)
+    create: bool = False
+
+
+class GitPushRequest(BaseModel):
+    remote: str = "origin"
+    branch: str | None = None
 
 
 class WorktreeMergeRequest(BaseModel):
@@ -285,6 +314,50 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/git/stage", dependencies=auth_dep)
+    async def git_stage(req: GitStageRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                stage_workspace_files,
+                sessions.config.workspace_root,
+                req.paths,
+                unstage=req.unstage,
+            )
+        except PathTraversalError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/git/branches", dependencies=auth_dep)
+    async def git_branches() -> dict[str, Any]:
+        return await asyncio.to_thread(list_git_branches, sessions.config.workspace_root)
+
+    @app.post("/api/git/checkout", dependencies=auth_dep)
+    async def git_checkout(req: GitCheckoutRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                checkout_git_branch,
+                sessions.config.workspace_root,
+                req.branch,
+                create=req.create,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/git/push", dependencies=auth_dep)
+    async def git_push(req: GitPushRequest) -> dict[str, Any]:
+        git_env = sessions.settings_store.get_git_env()
+        try:
+            return await asyncio.to_thread(
+                push_workspace_changes,
+                sessions.config.workspace_root,
+                remote=req.remote,
+                branch=req.branch,
+                env=git_env or None,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/terminal", dependencies=auth_dep)
     async def terminal_exec(req: TerminalRequest) -> dict[str, Any]:
         if not cfg.allow_terminal:
@@ -302,6 +375,100 @@ def create_app(
             timeout_seconds=timeout,
             env=runtime_env or None,
         )
+
+    @app.websocket("/api/terminal/ws")
+    async def terminal_ws(ws: WebSocket) -> None:
+        if not cfg.allow_terminal:
+            await ws.close(code=1008, reason="Terminal disabled")
+            return
+        if cfg.auth_token:
+            supplied = (ws.query_params.get("token") or "").strip()
+            if not supplied:
+                auth_header = ws.headers.get("authorization") or ""
+                if auth_header.lower().startswith("bearer "):
+                    supplied = auth_header[7:].strip()
+            if not supplied:
+                supplied = (ws.headers.get("x-gow-token") or "").strip()
+            if not supplied:
+                supplied = (ws.cookies.get("gow_token") or "").strip()
+            if not supplied or not hmac.compare_digest(supplied, cfg.auth_token):
+                await ws.close(code=1008, reason="Authentication required")
+                return
+
+        await ws.accept()
+        cwd = sessions.config.workspace_root
+        runtime_env = sessions.settings_store.get_runtime_env() or None
+        try:
+            pty_sess = PtySession(cwd, env=runtime_env)
+        except Exception as exc:  # noqa: BLE001
+            await ws.send_json({"type": "error", "error": f"Failed to start PTY: {exc}"})
+            await ws.close(code=1011)
+            return
+
+        loop = asyncio.get_running_loop()
+        out_q: asyncio.Queue[str | None] = asyncio.Queue()
+        reader_active = False
+
+        def _on_pty_readable() -> None:
+            chunk = pty_sess.read_chunk()
+            if chunk:
+                out_q.put_nowait(chunk.decode("utf-8", errors="replace"))
+            elif pty_sess.poll() is not None:
+                out_q.put_nowait(None)
+
+        async def _pump_output() -> None:
+            try:
+                while True:
+                    item = await out_q.get()
+                    if item is None:
+                        await ws.send_json({"type": "exit", "code": pty_sess.poll() or 0})
+                        return
+                    await ws.send_json({"type": "output", "data": item})
+            except Exception:  # noqa: BLE001 - socket closed
+                return
+
+        try:
+            loop.add_reader(pty_sess.master_fd, _on_pty_readable)
+            reader_active = True
+        except (NotImplementedError, OSError):
+            reader_active = False
+
+        sender_task = asyncio.create_task(_pump_output())
+        await ws.send_json({"type": "ready", "cwd": str(cwd)})
+        try:
+            while True:
+                raw_msg = await ws.receive_text()
+                try:
+                    msg = json.loads(raw_msg)
+                except json.JSONDecodeError:
+                    pty_sess.write(raw_msg)
+                    continue
+                if not isinstance(msg, dict):
+                    pty_sess.write(raw_msg)
+                    continue
+                mtype = str(msg.get("type") or "")
+                if mtype == "input":
+                    pty_sess.write(str(msg.get("data") or ""))
+                elif mtype == "resize":
+                    cols = int(msg.get("cols") or 100)
+                    rows = int(msg.get("rows") or 28)
+                    pty_sess.resize(cols, rows)
+                elif mtype == "close":
+                    break
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if reader_active:
+                try:
+                    loop.remove_reader(pty_sess.master_fd)
+                except Exception:  # noqa: BLE001
+                    pass
+            sender_task.cancel()
+            try:
+                await sender_task
+            except BaseException:  # noqa: BLE001
+                pass
+            pty_sess.close()
 
     @app.post("/api/uploads", dependencies=auth_dep)
     async def upload_file(req: UploadRequest) -> dict[str, Any]:

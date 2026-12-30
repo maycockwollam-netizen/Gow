@@ -42,9 +42,11 @@ from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
 from kinetic_sdk.server.runtime_manager import RuntimeManager
+from kinetic_sdk.server.session_store import SqliteSessionStore
 from kinetic_sdk.server.settings_store import SettingsStore
 from kinetic_sdk.server.workspace_ops import (
     PathTraversalError,
+    get_file_diff,
     get_git_diffs,
     get_workspace_info,
     read_workspace_file,
@@ -499,6 +501,7 @@ class SessionManager:
         self._lock = threading.Lock()
         self._state_dir = config.state_dir or (config.workspace_root / ".gow")
         self._sessions_path = self._state_dir / "sessions.json"
+        self._session_store = SqliteSessionStore(self._state_dir / "sessions.db")
         self._uploads_dir = self._state_dir / "uploads"
         self._memory_path = self._state_dir / "memory.json"
         self._audit_path = self._state_dir / "audit.jsonl"
@@ -515,26 +518,18 @@ class SessionManager:
     # --- persistence ---------------------------------------------------
 
     def _load_sessions(self) -> None:
-        if not self._sessions_path.is_file():
-            return
-        try:
-            raw = json.loads(self._sessions_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return
-        if not isinstance(raw, list):
-            return
-        for item in raw:
-            if isinstance(item, dict):
-                rec = SessionRecord.from_persisted(item)
-                self._sessions[rec.id] = rec
+        self._session_store.migrate_from_json(self._sessions_path)
+        for item in self._session_store.load_all():
+            rec = SessionRecord.from_persisted(item)
+            self._sessions[rec.id] = rec
+
+    def _persist_session(self, rec: SessionRecord) -> None:
+        self._session_store.upsert(rec.to_persisted())
 
     def _persist_sessions(self) -> None:
         with self._lock:
             payload = [rec.to_persisted() for rec in self._sessions.values()]
-        self._sessions_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self._sessions_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        tmp.replace(self._sessions_path)
+        self._session_store.upsert_many(payload)
 
     # --- persistent memory ---------------------------------------------
 
@@ -719,7 +714,7 @@ class SessionManager:
             if existed:
                 del self._sessions[session_id]
         if existed:
-            self._persist_sessions()
+            self._session_store.delete(session_id)
         return existed
 
     # --- audit log -----------------------------------------------------
@@ -855,6 +850,7 @@ class SessionManager:
             self.config.state_dir = new_state
             self._state_dir = new_state
             self._sessions_path = new_state / "sessions.json"
+            self._session_store = SqliteSessionStore(new_state / "sessions.db")
             self._uploads_dir = new_state / "uploads"
             self._memory_path = new_state / "memory.json"
             self._audit_path = new_state / "audit.jsonl"
@@ -1460,6 +1456,8 @@ class SessionManager:
         )
 
         # Configure optional TestGateVerifier for build mode with live LLM
+        main_loop = asyncio.get_running_loop()
+        live_gate_holder: dict[str, Any] = {"item": None, "attempt": 0}
         verifier: TestGateVerifier | None = None
         if (
             not is_demo
@@ -1475,7 +1473,89 @@ class SessionManager:
                 if part.strip()
             ]
             if cmds:
-                verifier = TestGateVerifier(cmds, root=str(active_ws_root))
+                max_gate_retries = int(settings.get("maxVerificationRetries") or 2)
+                max_attempts = max(1, max_gate_retries + 1)
+
+                def _gate_cmd_start(idx: int, total: int, gate_cmd: Any) -> None:
+                    def _apply() -> None:
+                        if idx == 1 or live_gate_holder["item"] is None:
+                            live_gate_holder["attempt"] += 1
+                            tg_live: dict[str, Any] = {
+                                "id": _uid("tg"),
+                                "kind": "testgate",
+                                "attempt": f"{live_gate_holder['attempt']}/{max_attempts}",
+                                "status": "running",
+                                "open": True,
+                                "commands": [
+                                    {
+                                        "cmd": c,
+                                        "status": "running" if i == 0 else "pending",
+                                        "exit": None,
+                                        "tail": "",
+                                    }
+                                    for i, c in enumerate(cmds)
+                                ],
+                            }
+                            live_gate_holder["item"] = tg_live
+                            rec.items.append(tg_live)
+                            rec.gate_status = "RUNNING"
+                            push("gate.started", {"item": tg_live})
+                        else:
+                            tg_live = live_gate_holder["item"]
+                            if 0 <= idx - 1 < len(tg_live["commands"]):
+                                tg_live["commands"][idx - 1]["status"] = "running"
+                            push(
+                                "gate.command_started",
+                                {
+                                    "id": tg_live["id"],
+                                    "index": idx - 1,
+                                    "cmd": gate_cmd.command,
+                                },
+                            )
+
+                    main_loop.call_soon_threadsafe(_apply)
+
+                def _gate_cmd_finish(idx: int, total: int, gate_cmd: Any, outcome: Any) -> None:
+                    def _apply() -> None:
+                        tg_live = live_gate_holder.get("item")
+                        if tg_live is None:
+                            return
+                        cmd_status = "pass" if outcome.passed else "fail"
+                        if 0 <= idx - 1 < len(tg_live["commands"]):
+                            tg_live["commands"][idx - 1].update(
+                                {
+                                    "status": cmd_status,
+                                    "exit": outcome.exit_code,
+                                    "tail": outcome.output_tail,
+                                }
+                            )
+                        done_all = (not outcome.passed) or idx == total
+                        if done_all:
+                            tg_live["status"] = "pass" if outcome.passed else "fail"
+                            tg_live["open"] = not outcome.passed
+                            rec.gate_status = "PASS" if outcome.passed else "FAIL"
+                        push(
+                            "gate.command_finished",
+                            {
+                                "id": tg_live["id"],
+                                "index": idx - 1,
+                                "cmd": gate_cmd.command,
+                                "status": cmd_status,
+                                "exit": outcome.exit_code,
+                                "tail": outcome.output_tail,
+                                "gateStatus": rec.gate_status if done_all else "RUNNING",
+                                "done": done_all,
+                            },
+                        )
+
+                    main_loop.call_soon_threadsafe(_apply)
+
+                verifier = TestGateVerifier(
+                    cmds,
+                    root=str(active_ws_root),
+                    on_command_start=_gate_cmd_start,
+                    on_command_finish=_gate_cmd_finish,
+                )
 
         # Optional RunBudget
         run_budget: RunBudget | None = None
@@ -1597,17 +1677,34 @@ class SessionManager:
                 item["status"] = "denied" if is_err else "done"
                 item["ms"] = ms
                 item["output"] = output_text
-                push(
-                    "tool.finished",
-                    {
-                        "id": item["id"],
-                        "tool": tname,
-                        "status": item["status"],
-                        "ms": ms,
-                        "isError": is_err,
-                        "output": output_text,
-                    },
-                )
+                diff_payload: dict[str, Any] | None = None
+                if not is_err and tname in ("file_editor", "apply_patch", "write_file"):
+                    tinput = item.get("input") or {}
+                    target_path = str(
+                        tinput.get("path")
+                        or tinput.get("file_path")
+                        or tinput.get("target_file")
+                        or ""
+                    ).strip()
+                    if target_path:
+                        diff_payload = get_file_diff(active_ws_root, target_path)
+                        if diff_payload is not None:
+                            item["diff"] = diff_payload["lines"]
+                            item["add"] = diff_payload["add"]
+                            item["del"] = diff_payload["del"]
+                ev_payload: dict[str, Any] = {
+                    "id": item["id"],
+                    "tool": tname,
+                    "status": item["status"],
+                    "ms": ms,
+                    "isError": is_err,
+                    "output": output_text,
+                }
+                if diff_payload is not None:
+                    ev_payload["diff"] = diff_payload["lines"]
+                    ev_payload["add"] = diff_payload["add"]
+                    ev_payload["del"] = diff_payload["del"]
+                push("tool.finished", ev_payload)
             if tname in ("delegate", "delegate_batch") and running_subagents:
                 summary_line = output_text.splitlines()[0][:140] if output_text.strip() else ""
                 while running_subagents:
@@ -1737,6 +1834,18 @@ class SessionManager:
                         assistant_added = True
                     assistant_item["text"] += delta
                     push("agent.text_delta", {"id": assistant_item["id"], "delta": delta})
+            elif ev.type == "agent.reasoning_trace":
+                text = str(ev.payload.get("text") or "").strip()
+                if text:
+                    thought_item: dict[str, Any] = {
+                        "id": _uid("th"),
+                        "kind": "thought",
+                        "duration": f"iter {int(ev.payload.get('iteration') or 0) + 1}",
+                        "text": redact_secrets(text)[:4000],
+                        "open": False,
+                    }
+                    rec.items.append(thought_item)
+                    push("agent.reasoning_trace", thought_item)
             elif ev.type == "llm.usage":
                 inp = int(ev.payload.get("input_tokens") or 0)
                 out = int(ev.payload.get("output_tokens") or 0)
@@ -1869,22 +1978,39 @@ class SessionManager:
                 if verifier is not None and verifier.last_outcomes:
                     all_ok = all(o.passed for o in verifier.last_outcomes)
                     rec.gate_status = "PASS" if all_ok else "FAIL"
-                    tg_item = {
-                        "id": _uid("tg"),
-                        "kind": "testgate",
-                        "attempt": "1/1",
-                        "status": "pass" if all_ok else "fail",
-                        "open": not all_ok,
-                        "commands": [
-                            {
-                                "cmd": o.command,
-                                "exit": o.exit_code,
-                                "tail": o.output_tail,
-                            }
-                            for o in verifier.last_outcomes
-                        ],
-                    }
-                    rec.items.append(tg_item)
+                    live_tg = live_gate_holder.get("item")
+                    if live_tg is not None:
+                        live_tg["status"] = "pass" if all_ok else "fail"
+                        live_tg["open"] = not all_ok
+                        for i, o in enumerate(verifier.last_outcomes):
+                            if i < len(live_tg["commands"]):
+                                live_tg["commands"][i].update(
+                                    {
+                                        "cmd": o.command,
+                                        "status": "pass" if o.passed else "fail",
+                                        "exit": o.exit_code,
+                                        "tail": o.output_tail,
+                                    }
+                                )
+                        tg_item = live_tg
+                    else:
+                        tg_item = {
+                            "id": _uid("tg"),
+                            "kind": "testgate",
+                            "attempt": "1/1",
+                            "status": "pass" if all_ok else "fail",
+                            "open": not all_ok,
+                            "commands": [
+                                {
+                                    "cmd": o.command,
+                                    "status": "pass" if o.passed else "fail",
+                                    "exit": o.exit_code,
+                                    "tail": o.output_tail,
+                                }
+                                for o in verifier.last_outcomes
+                            ],
+                        }
+                        rec.items.append(tg_item)
                     push("verification.completed", {"gateStatus": rec.gate_status, "item": tg_item})
                     if not all_ok:
                         _fire_notification(

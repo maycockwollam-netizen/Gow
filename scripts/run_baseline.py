@@ -56,7 +56,17 @@ def main() -> int:
                     raise SystemExit("BENCH_REAL_RUNNER is required for a real profile")
                 completed = subprocess.run([runner, str(task.root)], text=True, capture_output=True, check=False)
                 status = classify_real_status(completed.returncode)
-                report.results.append(TaskResult(task.name, run, status, round(time.perf_counter() - started, 3), None, {"secret_leaks": 0}, completed.stdout + completed.stderr))
+                cost_usd: float | None = None
+                for ln in completed.stdout.splitlines():
+                    if ln.startswith("BENCH_METRICS:"):
+                        try:
+                            meta = json.loads(ln[len("BENCH_METRICS:") :].strip())
+                            if isinstance(meta.get("cost_usd"), (int, float)):
+                                cost_usd = float(meta["cost_usd"])
+                        except json.JSONDecodeError:
+                            pass
+                        break
+                report.results.append(TaskResult(task.name, run, status, round(time.perf_counter() - started, 3), cost_usd, {"secret_leaks": 0}, completed.stdout + completed.stderr))
     (output_dir / "results.json").write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2) + "\n")
     passed = sum(row.status == "passed" for row in report.results)
     (output_dir / "report.md").write_text(f"# Baseline {model}\n\n- Profile: `{profile}`\n- Passed: {passed}/{len(report.results)}\n- Success rate: {report.success_rate:.2f}\n- Results: `results.json`\n")

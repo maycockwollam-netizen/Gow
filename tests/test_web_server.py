@@ -1303,3 +1303,278 @@ def test_bot_telegram_import_safe_and_delegate_bound(tmp_path: Path, monkeypatch
         ConversationState(), cfg, llm=MockLLMClient([text_response("ok")])
     )
     assert agent._tools["delegate"]._parent is agent  # type: ignore[attr-defined]
+
+
+def test_sqlite_session_store_persistence_and_json_migration(tmp_path: Path) -> None:
+    from kinetic_sdk.server import SqliteSessionStore
+
+    legacy_json = tmp_path / "sessions.json"
+    legacy_json.write_text(
+        json.dumps(
+            [
+                {
+                    "id": "s_old",
+                    "title": "Legacy Chat",
+                    "updatedAt": "2026-12-29T00:00:00Z",
+                    "items": [{"id": "u1", "kind": "user", "text": "hello"}],
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    db_path = tmp_path / "sessions.db"
+    store = SqliteSessionStore(db_path)
+    migrated = store.migrate_from_json(legacy_json)
+    assert migrated == 1
+    assert not legacy_json.exists()
+    assert (tmp_path / "sessions.json.bak").is_file()
+
+    rows = store.load_all()
+    assert len(rows) == 1 and rows[0]["id"] == "s_old"
+
+    store.upsert({"id": "s_new", "title": "New", "updatedAt": "2026-12-30T00:00:00Z"})
+    rows = store.load_all()
+    assert [r["id"] for r in rows] == ["s_new", "s_old"]
+
+    store.delete("s_old")
+    assert [r["id"] for r in store.load_all()] == ["s_new"]
+
+    # Re-opening DB preserves data
+    store2 = SqliteSessionStore(db_path)
+    assert [r["id"] for r in store2.load_all()] == ["s_new"]
+
+
+def test_timeline_reasoning_trace_inline_diff_and_live_testgate(tmp_path: Path) -> None:
+    from kinetic_sdk.llm import LLMResponse, ToolCall
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    store = SettingsStore(cfg.state_dir / "settings.json")  # type: ignore[operator]
+    store.update(
+        {
+            "settings": {
+                "criticEnabled": True,
+                "criticCommands": "python3 -c 'print(42)'",
+                "maxVerificationRetries": 1,
+            }
+        }
+    )
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        return MockLLMClient(
+            [
+                LLMResponse(
+                    content="",
+                    raw={"reasoning_content": "Analyzing file before creating note.txt"},
+                    tool_calls=[
+                        ToolCall(
+                            id="c_edit",
+                            name="file_editor",
+                            arguments={
+                                "action": "create",
+                                "path": "note.txt",
+                                "file_text": "hello world\n",
+                            },
+                        )
+                    ],
+                ),
+                text_response("Created note.txt"),
+            ]
+        )
+
+    mgr = SessionManager(cfg, store, llm_factory=factory)
+    sess = mgr.create_session("Timeline D5")
+
+    async def exercise() -> list[dict[str, Any]]:
+        frames: list[dict[str, Any]] = []
+        async for chunk in mgr.stream_prompt(
+            sess.id, prompt="create note", mode="build", policy="auto"
+        ):
+            frames.extend(_parse_sse_frames(chunk.encode("utf-8")))
+        return frames
+
+    frames = asyncio.run(exercise())
+    types = [f["type"] for f in frames]
+    assert "agent.reasoning_trace" in types
+    assert "gate.started" in types
+    assert "gate.command_finished" in types
+    assert "verification.completed" in types
+
+    thought_frames = [f for f in frames if f["type"] == "agent.reasoning_trace"]
+    assert "Analyzing file" in thought_frames[0]["payload"]["text"]
+
+    finished_edits = [
+        f for f in frames if f["type"] == "tool.finished" and f["payload"].get("tool") == "file_editor"
+    ]
+    assert finished_edits and finished_edits[0]["payload"].get("add", 0) >= 1
+    assert finished_edits[0]["payload"].get("diff")
+
+    # Reused live TestGate card (no duplicate card)
+    tg_items = [it for it in sess.items if it.get("kind") == "testgate"]
+    assert len(tg_items) == 1 and tg_items[0]["status"] == "pass"
+
+
+def test_git_stage_branches_checkout_and_push_endpoints(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    bare = tmp_path / "remote.git"
+    repo = tmp_path / "repo"
+    bare.mkdir()
+    repo.mkdir()
+    subprocess.run(["git", "init", "--bare", "-q"], cwd=str(bare), check=True)
+    _init_git_repo(repo)
+    subprocess.run(["git", "remote", "add", "origin", str(bare)], cwd=str(repo), check=True)
+
+    cfg = ServerConfig(workspace_root=repo, static_dir=repo)
+    app = create_app(cfg)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(app, "GET", "/api/git/branches")
+        assert st == 200
+        init_branch = json.loads(body)["current"]
+
+        # Modify & stage/unstage
+        (repo / "hello.py").write_text("def greet():\n    return 'hi d5'\n", encoding="utf-8")
+        st, _, _ = await _asgi_request(
+            app, "POST", "/api/git/stage", json_body={"paths": ["hello.py"], "unstage": False}
+        )
+        assert st == 200
+        st, _, body = await _asgi_request(app, "GET", "/api/diffs")
+        assert st == 200
+        diff_entry = next(d for d in json.loads(body)["diffs"] if d["file"] == "hello.py")
+        assert diff_entry["staged"] is True
+
+        st, _, _ = await _asgi_request(
+            app, "POST", "/api/git/stage", json_body={"paths": ["hello.py"], "unstage": True}
+        )
+        assert st == 200
+        st, _, body = await _asgi_request(app, "GET", "/api/diffs")
+        diff_entry = next(d for d in json.loads(body)["diffs"] if d["file"] == "hello.py")
+        assert diff_entry["staged"] is False
+
+        # Reject invalid branch names
+        for bad in ("../bad", "-flag", "a..b"):
+            st, _, _ = await _asgi_request(
+                app, "POST", "/api/git/checkout", json_body={"branch": bad, "create": True}
+            )
+            assert st == 400
+
+        # Create branch, commit, push to bare remote
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/git/checkout", json_body={"branch": "feat/d5", "create": True}
+        )
+        assert st == 200 and json.loads(body)["branch"] == "feat/d5"
+
+        st, _, _ = await _asgi_request(
+            app, "POST", "/api/git/commit", json_body={"message": "d5 commit", "files": ["hello.py"]}
+        )
+        assert st == 200
+
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/git/push", json_body={"remote": "origin", "branch": "feat/d5"}
+        )
+        assert st == 200, body.decode("utf-8", errors="replace")
+        assert json.loads(body)["pushed"] is True
+
+        # Switch back
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/git/checkout", json_body={"branch": init_branch, "create": False}
+        )
+        assert st == 200
+
+    asyncio.run(exercise())
+
+
+def test_pty_websocket_interactive_terminal_and_auth(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path, auth_token="secret-ws")
+    app = create_app(cfg)
+
+    async def _ws_call(
+        token: str | None, to_send: list[str]
+    ) -> tuple[list[dict[str, Any]], int | None]:
+        in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        await in_q.put({"type": "websocket.connect"})
+        for txt in to_send:
+            await in_q.put({"type": "websocket.receive", "text": txt})
+
+        sent: list[dict[str, Any]] = []
+        close_code: int | None = None
+        output_text = ""
+
+        async def receive() -> dict[str, Any]:
+            return await in_q.get()
+
+        async def send(msg: dict[str, Any]) -> None:
+            nonlocal close_code, output_text
+            if msg["type"] == "websocket.send" and "text" in msg:
+                data = json.loads(msg["text"])
+                sent.append(data)
+                if data.get("type") == "output":
+                    output_text += data.get("data", "")
+                    if "hello_pty" in output_text:
+                        await in_q.put({"type": "websocket.disconnect", "code": 1000})
+            elif msg["type"] == "websocket.close":
+                close_code = int(msg.get("code", 1000))
+
+        query_str = f"token={token}".encode("ascii") if token else b""
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/api/terminal/ws",
+            "raw_path": b"/api/terminal/ws",
+            "query_string": query_str,
+            "headers": [],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 8000),
+            "subprotocols": [],
+        }
+        await asyncio.wait_for(app(scope, receive, send), timeout=5.0)
+        return sent, close_code
+
+    async def exercise() -> None:
+        # Unauthorized token rejected with 1008
+        _sent_bad, code_bad = await _ws_call("wrong", [])
+        assert code_bad == 1008
+
+        # Authorized interactive PTY session echoes hello_pty
+        sent_ok, _ = await _ws_call(
+            "secret-ws",
+            [
+                json.dumps({"type": "resize", "cols": 100, "rows": 24}),
+                json.dumps({"type": "input", "data": "echo hello_pty\n"}),
+            ],
+        )
+        assert any(m.get("type") == "ready" for m in sent_ok)
+        joined = "".join(m.get("data", "") for m in sent_ok if m.get("type") == "output")
+        assert "hello_pty" in joined
+
+    asyncio.run(exercise())
+
+
+def test_web_ui_bundle_and_packaged_static_in_sync(tmp_path: Path) -> None:
+    import sys
+
+    from kinetic_sdk.server.config import _default_static_dir
+
+    root = Path(__file__).resolve().parent.parent
+    proc = subprocess.run(
+        [sys.executable, str(root / "web_ui" / "build_bundle.py"), "--check"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+
+    resolved = _default_static_dir(tmp_path)
+    assert resolved is not None and (resolved / "index.html").is_file()
+    assert (root / "kinetic_sdk" / "server" / "static" / "src" / "bundle.js").is_file()
+

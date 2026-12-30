@@ -273,6 +273,17 @@
 
       <!-- Pane: Interactive Terminal -->
       <div id="pane-terminal" class="wpane hidden flex-1 flex-col overflow-hidden bg-canvas">
+        <div class="shrink-0 flex items-center justify-between gap-2 border-b border-line bg-panel px-3 py-1.5 text-[10.5px] font-mono">
+          <div class="flex items-center gap-2">
+            <span id="pty-status-dot" class="h-1.5 w-1.5 rounded-full bg-neutral-500"></span>
+            <span id="pty-status-label" class="text-inkMuted">exec</span>
+            <button id="pty-mode-toggle" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[10px] text-inkMuted hover:text-ink transition">PTY WS</button>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button id="pty-ctrlc-btn" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[10px] text-inkMuted hover:text-amber-300 transition">Ctrl+C</button>
+            <button id="term-clear-btn" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[10px] text-inkMuted hover:text-ink transition">Clear</button>
+          </div>
+        </div>
         <div id="term-output" class="flex-1 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed space-y-2"></div>
         <div class="border-t border-line bg-panel px-3 py-2 flex items-center gap-2 font-mono text-xs">
           <span class="text-emerald-400 shrink-0">$</span>
@@ -317,8 +328,9 @@
         <div class="rounded-lg border border-line bg-elevated p-2.5 font-mono text-[11px] space-y-1 text-inkMuted">
           <div><span class="text-sky-400">GET </span> /api/health · /api/workspace</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-amber-400">PUT</span> /api/files/content?path=...</div>
-          <div><span class="text-sky-400">GET </span> /api/diffs · <span class="text-emerald-400">POST</span> /api/git/revert · /commit</div>
-          <div><span class="text-emerald-400">POST</span> /api/terminal · /api/uploads</div>
+          <div><span class="text-sky-400">GET </span> /api/diffs · <span class="text-sky-400">GET </span> /api/git/branches</div>
+          <div><span class="text-emerald-400">POST</span> /api/git/stage · /checkout · /revert · /commit · /push</div>
+          <div><span class="text-emerald-400">POST</span> /api/terminal · <span class="text-amber-400">WS</span> /api/terminal/ws · /uploads</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-rose-400">DEL</span> /api/memory · /api/audit</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-emerald-400">POST</span> / <span class="text-rose-400">DEL</span> /api/skills(/upload-zip)</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-emerald-400">POST</span> /api/workspaces(/switch)</div>

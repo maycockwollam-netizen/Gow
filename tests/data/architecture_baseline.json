@@ -1110,11 +1110,13 @@
       "IntegrationNotifier",
       "LLMFactory",
       "MCPManager",
+      "PtySession",
       "RuntimeManager",
       "ServerConfig",
       "SessionManager",
       "SessionRecord",
       "SettingsStore",
+      "SqliteSessionStore",
       "WebServerPermissionPolicy",
       "create_app",
       "run_server"

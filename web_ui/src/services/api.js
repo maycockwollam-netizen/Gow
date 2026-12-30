@@ -253,6 +253,39 @@ export function switchWorkspace(path) {
   });
 }
 
+export function stageGitFiles(paths, unstage = false) {
+  return requestJson('/git/stage', {
+    method: 'POST',
+    body: JSON.stringify({ paths, unstage }),
+  });
+}
+
+export function fetchGitBranches() {
+  return requestJson('/git/branches');
+}
+
+export function checkoutGitBranch(branch, create = false) {
+  return requestJson('/git/checkout', {
+    method: 'POST',
+    body: JSON.stringify({ branch, create }),
+  });
+}
+
+export function pushGitChanges(remote = 'origin', branch = null) {
+  const payload = branch ? { remote, branch } : { remote };
+  return requestJson('/git/push', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function buildTerminalWsUrl() {
+  const base = API_BASE_URL.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  const token = getAuthToken();
+  const q = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${base}/terminal/ws${q}`;
+}
+
 export async function sendPromptStream({
   sessionId,
   prompt,

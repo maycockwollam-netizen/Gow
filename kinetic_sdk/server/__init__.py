@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
+from kinetic_sdk.server.pty_terminal import PtySession
 from kinetic_sdk.server.runtime_manager import RuntimeManager
 from kinetic_sdk.server.session_manager import (
     LLMFactory,
@@ -20,6 +21,7 @@ from kinetic_sdk.server.session_manager import (
     SessionRecord,
     WebServerPermissionPolicy,
 )
+from kinetic_sdk.server.session_store import SqliteSessionStore
 from kinetic_sdk.server.settings_store import SettingsStore
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -61,11 +63,13 @@ __all__ = [
     "IntegrationNotifier",
     "LLMFactory",
     "MCPManager",
+    "PtySession",
     "RuntimeManager",
     "ServerConfig",
     "SessionManager",
     "SessionRecord",
     "SettingsStore",
+    "SqliteSessionStore",
     "WebServerPermissionPolicy",
     "create_app",
     "run_server",

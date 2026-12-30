@@ -1,0 +1,162 @@
+"""SQLite-backed session persistence for the Gow web server."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any
+
+
+class SqliteSessionStore:
+    """Thread-safe SQLite (WAL) store for serialized ``SessionRecord`` dicts."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._init_schema()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(str(self.db_path), timeout=5.0)
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA busy_timeout=5000;")
+        return conn
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS sessions (
+                        id TEXT PRIMARY KEY,
+                        updated_at TEXT NOT NULL,
+                        payload TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_sessions_updated "
+                    "ON sessions(updated_at DESC)"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def load_all(self) -> list[dict[str, Any]]:
+        """Return all stored session dicts ordered by ``updated_at DESC``."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT payload FROM sessions ORDER BY updated_at DESC"
+                ).fetchall()
+            finally:
+                conn.close()
+        out: list[dict[str, Any]] = []
+        for (raw,) in rows:
+            try:
+                decoded = json.loads(raw)
+                if isinstance(decoded, dict):
+                    out.append(decoded)
+            except (TypeError, json.JSONDecodeError):
+                continue
+        return out
+
+    def upsert(self, session_dict: dict[str, Any]) -> None:
+        """Atomically insert or update a single session record."""
+        sid = str(session_dict.get("id") or "")
+        if not sid:
+            return
+        updated_at = str(session_dict.get("updatedAt") or session_dict.get("updated_at") or "")
+        payload = json.dumps(session_dict, ensure_ascii=False)
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO sessions (id, updated_at, payload)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        updated_at = excluded.updated_at,
+                        payload = excluded.payload
+                    """,
+                    (sid, updated_at, payload),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def upsert_many(self, session_dicts: list[dict[str, Any]]) -> None:
+        """Upsert multiple session records inside one transaction."""
+        rows: list[tuple[str, str, str]] = []
+        for item in session_dicts:
+            if not isinstance(item, dict):
+                continue
+            sid = str(item.get("id") or "")
+            if not sid:
+                continue
+            updated_at = str(item.get("updatedAt") or item.get("updated_at") or "")
+            rows.append((sid, updated_at, json.dumps(item, ensure_ascii=False)))
+        if not rows:
+            return
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.executemany(
+                    """
+                    INSERT INTO sessions (id, updated_at, payload)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        updated_at = excluded.updated_at,
+                        payload = excluded.payload
+                    """,
+                    rows,
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def delete(self, session_id: str) -> None:
+        """Delete a session record by ID."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+                conn.commit()
+            finally:
+                conn.close()
+
+    def migrate_from_json(self, json_path: Path) -> int:
+        """One-time migration from legacy ``sessions.json`` when the DB is empty."""
+        if not json_path.is_file():
+            return 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                count_row = conn.execute("SELECT COUNT(*) FROM sessions").fetchone()
+                if count_row and int(count_row[0]) > 0:
+                    return 0
+            finally:
+                conn.close()
+        try:
+            raw = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return 0
+        if not isinstance(raw, list):
+            return 0
+        valid = [item for item in raw if isinstance(item, dict) and item.get("id")]
+        if valid:
+            self.upsert_many(valid)
+        try:
+            backup = json_path.with_suffix(".json.bak")
+            json_path.replace(backup)
+        except OSError:
+            pass
+        return len(valid)
+
+
+__all__ = ["SqliteSessionStore"]

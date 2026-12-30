@@ -81,6 +81,8 @@ class TestGateVerifier:
         tool: TerminalTool | None = None,
         timeout_seconds: float | None = None,
         max_feedback_chars: int = 2_000,
+        on_command_start: Callable[[int, int, GateCommand], None] | None = None,
+        on_command_finish: Callable[[int, int, GateCommand, GateOutcome], None] | None = None,
     ) -> None:
         normalised = tuple(
             cmd if isinstance(cmd, GateCommand) else GateCommand(cmd) for cmd in commands
@@ -91,6 +93,8 @@ class TestGateVerifier:
         self.root = root
         self.tool = tool or TerminalTool(root, timeout_seconds=timeout_seconds or 300.0)
         self.max_feedback_chars = max_feedback_chars
+        self._on_command_start = on_command_start
+        self._on_command_finish = on_command_finish
         #: Outcome of the most recent :meth:`verify` call (None before the first).
         self.last_outcomes: tuple[GateOutcome, ...] = ()
         self._runner: Callable[[GateCommand], ToolResult] = self._run_with_tool
@@ -100,10 +104,21 @@ class TestGateVerifier:
     def verify(self, task: str, answer: str, plan: object | None = None) -> VerificationResult:
         """Run every gate command; reject with the first failure's output."""
         outcomes: list[GateOutcome] = []
-        for gate in self.commands:
+        total = len(self.commands)
+        for idx, gate in enumerate(self.commands, start=1):
+            if self._on_command_start is not None:
+                try:
+                    self._on_command_start(idx, total, gate)
+                except Exception:  # noqa: BLE001 - observer callback must never break gate
+                    pass
             result = self._runner(gate)
             outcome = self._outcome(gate, result)
             outcomes.append(outcome)
+            if self._on_command_finish is not None:
+                try:
+                    self._on_command_finish(idx, total, gate, outcome)
+                except Exception:  # noqa: BLE001 - observer callback must never break gate
+                    pass
             if not outcome.passed:
                 self.last_outcomes = tuple(outcomes)
                 return VerificationResult(False, self._feedback(outcome))

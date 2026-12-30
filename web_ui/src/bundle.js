@@ -387,6 +387,39 @@ function switchWorkspace(path) {
   });
 }
 
+function stageGitFiles(paths, unstage = false) {
+  return requestJson('/git/stage', {
+    method: 'POST',
+    body: JSON.stringify({ paths, unstage }),
+  });
+}
+
+function fetchGitBranches() {
+  return requestJson('/git/branches');
+}
+
+function checkoutGitBranch(branch, create = false) {
+  return requestJson('/git/checkout', {
+    method: 'POST',
+    body: JSON.stringify({ branch, create }),
+  });
+}
+
+function pushGitChanges(remote = 'origin', branch = null) {
+  const payload = branch ? { remote, branch } : { remote };
+  return requestJson('/git/push', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+function buildTerminalWsUrl() {
+  const base = API_BASE_URL.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:');
+  const token = getAuthToken();
+  const q = token ? `?token=${encodeURIComponent(token)}` : '';
+  return `${base}/terminal/ws${q}`;
+}
+
 async function sendPromptStream({
   sessionId,
   prompt,
@@ -437,15 +470,8 @@ async function sendPromptStream({
 }
 
 
-  // --- src/app.js ---
-
-
-
-
-
-
-
-    (function () {
+  // --- src/state.js ---
+// Shared UI state, helpers, markdown & diff renderers
 
 
       function toast(msg) {
@@ -750,6 +776,10 @@ async function sendPromptStream({
 
       const cur = () => state.sessions.find((s) => s.id === state.activeSessionId) || state.sessions[0];
 
+
+
+  // --- src/timeline.js ---
+// Rail, header, plan strip, timeline & task renderers
       // -------------------- Render --------------------
       function renderAll() {
         renderRail();
@@ -982,29 +1012,38 @@ async function sendPromptStream({
         }
 
         if (it.kind === 'testgate') {
+          const isRunning = it.status === 'running';
           const ok = it.status === 'pass';
+          const badgeCls = isRunning ? 'text-amber-300' : ok ? 'text-emerald-400' : 'text-rose-400';
+          const badgeTxt = isRunning ? 'running...' : ok ? 'passed' : 'failed';
+          const leadIcon = isRunning
+            ? '<span class="h-2.5 w-2.5 rounded-full bg-amber-400 pulse-dot shrink-0"></span>'
+            : `<i data-lucide="${ok ? 'check' : 'alert-circle'}" class="h-3.5 w-3.5 ${ok ? 'text-emerald-400' : 'text-rose-400'} shrink-0"></i>`;
           return `<div class="my-[-6px]">
             <button type="button" data-toggle="${it.id}" data-open="${it.open ? 'true' : 'false'}" class="row-trigger flex h-8 w-full items-center justify-between gap-2 rounded-md px-1.5 text-left hover:bg-white/[0.03] transition">
               <div class="flex items-center gap-2 min-w-0">
-                <i data-lucide="${ok ? 'check' : 'alert-circle'}" class="h-3.5 w-3.5 ${ok ? 'text-emerald-400' : 'text-rose-400'} shrink-0"></i>
+                ${leadIcon}
                 <span class="text-xs font-medium text-neutral-300">TestGate</span>
-                <span class="truncate font-mono text-xs text-inkMuted">${esc(it.commands.map((c) => c.cmd.split(' ')[0]).join(', '))}</span>
+                <span class="truncate font-mono text-xs text-inkMuted">${esc((it.commands || []).map((c) => String(c.cmd || '').split(' ')[0]).join(', '))}</span>
               </div>
               <div class="flex items-center gap-2 shrink-0">
-                <span class="font-mono text-[10.5px] ${ok ? 'text-emerald-400' : 'text-rose-400'}">${ok ? 'passed' : 'failed'} · ${esc(it.attempt)}</span>
+                <span class="font-mono text-[10.5px] ${badgeCls}">${badgeTxt} · ${esc(it.attempt)}</span>
                 <i data-lucide="${it.open ? 'chevron-down' : 'chevron-right'}" class="row-chevron h-3.5 w-3.5 text-inkFaint"></i>
               </div>
             </button>
             ${
               it.open
                 ? `<div class="mt-1 mb-1.5 ml-3 border-l border-line pl-3 space-y-1 font-mono text-[11px]">
-                    ${it.commands
-                      .map(
-                        (c) => `<div class="rounded-lg bg-rail border border-line px-2.5 py-1.5">
-                          <div class="flex justify-between gap-2"><span class="text-neutral-300">$ ${esc(c.cmd)}</span><span class="${c.exit === 0 ? 'text-emerald-400' : 'text-rose-400'}">exit ${c.exit}</span></div>
-                          <div class="text-inkFaint mt-0.5">${esc(c.tail)}</div>
-                        </div>`
-                      )
+                    ${(it.commands || [])
+                      .map((c) => {
+                        const cs = c.status || (c.exit === 0 ? 'pass' : c.exit === null || c.exit === undefined ? 'pending' : 'fail');
+                        const rightTxt = cs === 'running' ? 'running...' : cs === 'pending' ? 'pending' : `exit ${c.exit}`;
+                        const rightCls = cs === 'pass' ? 'text-emerald-400' : cs === 'running' ? 'text-amber-300' : cs === 'pending' ? 'text-inkFaint' : 'text-rose-400';
+                        return `<div class="rounded-lg bg-rail border border-line px-2.5 py-1.5">
+                          <div class="flex justify-between gap-2"><span class="text-neutral-300">$ ${esc(c.cmd)}</span><span class="${rightCls}">${rightTxt}</span></div>
+                          ${c.tail ? `<div class="text-inkFaint mt-0.5 whitespace-pre-wrap">${esc(c.tail)}</div>` : ''}
+                        </div>`;
+                      })
                       .join('')}
                   </div>`
                 : ''
@@ -1141,13 +1180,28 @@ async function sendPromptStream({
         }).join('');
       }
 
+
+
+  // --- src/workspace.js ---
+// Workspace panel, ANSI/PTY WebSocket controller, Git & live helpers
       function renderWorkspacePanel() {
         const s = cur();
         $('tab-diff-count').textContent = String(s.diffs.length);
         renderTasksPane();
         $('files-root-label').textContent = `${state.project} /`;
 
-        // Diffs + Worktree banner + Quick Commit bar
+        // Diffs + Worktree banner + Git Branch/Push bar + Quick Commit bar
+        const branchOptions = (state.gitBranches && state.gitBranches.length ? state.gitBranches : [state.branch || 'main'])
+          .map((b) => `<option value="${esc(b)}" class="bg-elevated text-ink"${b === state.branch ? ' selected' : ''}>${esc(b)}</option>`)
+          .join('');
+        const gitBar = `<div class="flex flex-wrap items-center justify-between gap-1.5 rounded-xl border border-line bg-panel p-2 text-[11px]">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="font-mono text-inkFaint shrink-0">branch:</span>
+              <select id="git-branch-select" class="max-w-[140px] rounded border border-lineStrong bg-elevated px-2 py-0.5 font-mono text-[11px] text-ink focus:outline-none">${branchOptions}</select>
+              <button type="button" id="git-new-branch-btn" class="rounded border border-line bg-elevated px-2 py-0.5 text-[10.5px] text-inkMuted hover:text-ink transition">+ Branch</button>
+            </div>
+            <button type="button" id="git-push-btn" class="rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-[10.5px] text-sky-200 hover:bg-sky-500/20 transition">Push</button>
+          </div>`;
         const wtBanner = s.worktreeBranch
           ? `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px]">
               <span class="font-mono text-sky-200 truncate">worktree: ${esc(s.worktreeBranch)}</span>
@@ -1168,9 +1222,10 @@ async function sendPromptStream({
               .map(
                 (d) => `<div class="overflow-hidden rounded-xl border border-line bg-panel">
                   <div class="flex items-center justify-between gap-2 border-b border-line px-3 py-2 text-xs">
-                    <span class="font-mono text-neutral-200 truncate">${esc(d.file)}</span>
-                    <div class="flex items-center gap-2 shrink-0">
+                    <span class="font-mono text-neutral-200 truncate">${esc(d.file)}${d.staged ? ' <span class="ml-1 rounded bg-emerald-500/15 border border-emerald-500/30 px-1 py-0.5 text-[9.5px] text-emerald-300">staged</span>' : ''}</span>
+                    <div class="flex items-center gap-1.5 shrink-0">
                       <span class="font-mono text-[10.5px]"><span class="text-emerald-400">+${d.add}</span> <span class="text-rose-400">-${d.del}</span></span>
+                      <button type="button" data-stage-file="${esc(d.file)}" data-staged="${d.staged ? '1' : '0'}" class="diff-stage-btn rounded border border-line px-1.5 py-0.5 text-[10px] text-inkMuted hover:border-emerald-500/40 hover:text-emerald-300 transition">${d.staged ? 'Unstage' : 'Stage'}</button>
                       <button type="button" data-revert-file="${esc(d.file)}" class="diff-revert-btn rounded border border-line px-1.5 py-0.5 text-[10px] text-inkMuted hover:border-rose-500/40 hover:text-rose-300 transition">Revert</button>
                     </div>
                   </div>
@@ -1179,7 +1234,7 @@ async function sendPromptStream({
               )
               .join('')
           : '<div class="py-12 text-center text-xs text-inkFaint">Chưa có thay đổi file trong phiên này.</div>';
-        $('pane-changes').innerHTML = wtBanner + commitBar + diffCards;
+        $('pane-changes').innerHTML = gitBar + wtBanner + commitBar + diffCards;
 
         // Files
         const filesList = state.workspaceFiles.length ? state.workspaceFiles : WORKSPACE_FILES;
@@ -1217,15 +1272,29 @@ async function sendPromptStream({
             </div><pre class="text-neutral-300">${esc(previewContent)}</pre>`;
         }
 
-        // Terminal
-        $('term-output').innerHTML = state.terminal
-          .map(
-            (t) => `<div class="space-y-0.5">
-              <div class="text-neutral-200"><span class="text-emerald-400">$</span> ${esc(t.cmd)}</div>
-              <pre class="text-inkMuted pl-3">${esc(t.out)}</pre>
-            </div>`
-          )
-          .join('');
+        // Terminal (PTY WebSocket with ANSI colors, or Exec history fallback)
+        const ptyDot = $('pty-status-dot');
+        const ptyLabel = $('pty-status-label');
+        const ptyToggle = $('pty-mode-toggle');
+        if (ptyDot && ptyLabel && ptyToggle) {
+          ptyDot.className = state.ptyMode
+            ? (state.ptyConnected ? 'h-1.5 w-1.5 rounded-full bg-emerald-400' : 'h-1.5 w-1.5 rounded-full bg-amber-400 pulse-dot')
+            : 'h-1.5 w-1.5 rounded-full bg-neutral-500';
+          ptyLabel.textContent = state.ptyMode ? (state.ptyConnected ? 'pty live' : 'pty connecting') : 'exec';
+          ptyToggle.textContent = state.ptyMode ? 'Exec mode' : 'PTY WS';
+        }
+        if (state.ptyMode) {
+          $('term-output').innerHTML = `<pre class="whitespace-pre-wrap break-all text-neutral-200">${ansiToHtml(state.ptyOutput || 'Đang mở shell PTY...\n')}</pre>`;
+        } else {
+          $('term-output').innerHTML = state.terminal
+            .map(
+              (t) => `<div class="space-y-0.5">
+                <div class="text-neutral-200"><span class="text-emerald-400">$</span> ${esc(t.cmd)}</div>
+                <pre class="text-inkMuted pl-3">${esc(t.out)}</pre>
+              </div>`
+            )
+            .join('');
+        }
         $('term-output').scrollTop = $('term-output').scrollHeight;
 
         // Events / Audit Log
@@ -1313,6 +1382,125 @@ async function sendPromptStream({
         }
       }
 
+      function ansiToHtml(raw) {
+        const escaped = esc(String(raw || ''));
+        const colors = {
+          30: 'text-neutral-500', 31: 'text-rose-400', 32: 'text-emerald-400',
+          33: 'text-amber-300', 34: 'text-sky-400', 35: 'text-fuchsia-300',
+          36: 'text-cyan-300', 37: 'text-neutral-200',
+          90: 'text-neutral-400', 91: 'text-rose-300', 92: 'text-emerald-300',
+          93: 'text-amber-200', 94: 'text-sky-300', 95: 'text-fuchsia-200',
+          96: 'text-cyan-200', 97: 'text-white',
+        };
+        let open = false;
+        const out = escaped.replace(/\x1b\[([0-9;]*)m/g, (_, seq) => {
+          const codes = String(seq || '0').split(';').map((n) => parseInt(n, 10));
+          if (codes.includes(0)) {
+            const close = open ? '</span>' : '';
+            open = false;
+            return close;
+          }
+          const matched = codes.find((c) => colors[c]);
+          if (matched) {
+            const close = open ? '</span>' : '';
+            open = true;
+            return `${close}<span class="${colors[matched]}">`;
+          }
+          return '';
+        });
+        return open ? `${out}</span>` : out;
+      }
+
+      function disconnectPtyTerminal() {
+        if (state.ptySocket) {
+          try { state.ptySocket.close(); } catch (_) {}
+          state.ptySocket = null;
+        }
+        state.ptyConnected = false;
+      }
+
+      function sendPtyInput(data) {
+        if (state.ptySocket && state.ptySocket.readyState === WebSocket.OPEN) {
+          state.ptySocket.send(JSON.stringify({ type: 'input', data }));
+          return true;
+        }
+        return false;
+      }
+
+      function connectPtyTerminal() {
+        if (!state.backendConnected) {
+          state.ptyMode = false;
+          renderWorkspacePanel();
+          return;
+        }
+        disconnectPtyTerminal();
+        state.ptyMode = true;
+        state.ptyConnected = false;
+        state.ptyOutput = '';
+        renderWorkspacePanel();
+        try {
+          const ws = new WebSocket(buildTerminalWsUrl());
+          state.ptySocket = ws;
+          ws.onopen = () => {
+            state.ptyConnected = true;
+            renderWorkspacePanel();
+          };
+          ws.onmessage = (ev) => {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg.type === 'output' && typeof msg.data === 'string') {
+                state.ptyOutput = (state.ptyOutput + msg.data).slice(-40000);
+                renderWorkspacePanel();
+              } else if (msg.type === 'ready') {
+                state.ptyConnected = true;
+                state.ptyOutput += `[PTY ready: ${msg.cwd}]\n`;
+                renderWorkspacePanel();
+              } else if (msg.type === 'exit') {
+                state.ptyOutput += `\n[process exited ${msg.code}]\n`;
+                state.ptyConnected = false;
+                renderWorkspacePanel();
+              } else if (msg.type === 'error') {
+                state.ptyOutput += `\n[PTY error: ${msg.error}]\n`;
+                state.ptyConnected = false;
+                renderWorkspacePanel();
+              }
+            } catch (_) {
+              state.ptyOutput = (state.ptyOutput + String(ev.data || '')).slice(-40000);
+              renderWorkspacePanel();
+            }
+          };
+          ws.onerror = () => {
+            state.ptyConnected = false;
+            state.ptyMode = false;
+            toast('Không mở được PTY WebSocket — đã chuyển về Exec mode.');
+            renderWorkspacePanel();
+          };
+          ws.onclose = () => {
+            state.ptyConnected = false;
+            if (state.ptySocket === ws) state.ptySocket = null;
+            renderWorkspacePanel();
+          };
+        } catch (err) {
+          state.ptyMode = false;
+          state.ptyConnected = false;
+          toast(`Lỗi PTY WS: ${err.message}`);
+          renderWorkspacePanel();
+        }
+      }
+
+      async function refreshGitBranches() {
+        if (!state.backendConnected) return;
+        try {
+          const res = await fetchGitBranches();
+          if (res) {
+            if (res.current) state.branch = res.current;
+            if (Array.isArray(res.branches)) state.gitBranches = res.branches;
+            renderHeader();
+            renderWorkspacePanel();
+          }
+        } catch (_) {}
+      }
+
       async function refreshDiffsFromBackend() {
         if (!state.backendConnected) return;
         try {
@@ -1367,544 +1555,10 @@ async function sendPromptStream({
         }
       }
 
-      // -------------------- Agent Execution (Live SSE + Offline Fallback) --------------------
-      function wait(ms) {
-        return new Promise((resolve) => {
-          const t = setTimeout(() => {
-            state.timers = state.timers.filter((x) => x !== t);
-            resolve();
-          }, ms);
-          state.timers.push(t);
-        });
-      }
 
-      function cancelRun() {
-        state.timers.forEach((t) => clearTimeout(t));
-        state.timers = [];
-        const s = cur();
-        if (state.backendConnected) {
-          if (state.abortController) {
-            state.abortController.abort();
-            state.abortController = null;
-          }
-          cancelSessionRun(s.id).catch(() => {});
-        }
-        if (state.pendingApproval) {
-          state.pendingApproval.resolve('cancelled');
-          state.pendingApproval = null;
-        }
-        state.running = false;
-        s.items.forEach((it) => {
-          if (it.streaming) it.streaming = false;
-          if (it.status === 'running') it.status = 'denied';
-        });
-        s.items.push({ id: uid('sys'), kind: 'system', text: 'Đã dừng lượt chạy.' });
-        emit(s, 'agent.cancelled', { reason: 'user' });
-        renderAll();
-      }
 
-      async function streamText(s, fullText) {
-        const msg = { id: uid('a'), kind: 'assistant', text: '', streaming: true };
-        s.items.push(msg);
-        renderTimeline();
-        const words = fullText.split(' ');
-        for (let i = 0; i < words.length; i++) {
-          if (!state.running) return;
-          msg.text += (i === 0 ? '' : ' ') + words[i];
-          if (i % 3 === 0 || i === words.length - 1) renderTimeline();
-          await wait(20);
-        }
-        msg.streaming = false;
-        renderTimeline();
-      }
-
-      async function askApproval(s, tool, command) {
-        if (state.policy === 'auto') {
-          emit(s, 'permission.auto_allowed', { tool, command });
-          return 'approved';
-        }
-        const item = { id: uid('ap'), kind: 'approval', tool, command, decision: null };
-        s.items.push(item);
-        emit(s, 'permission.requested', { tool, command });
-        renderAll();
-        return new Promise((resolve) => {
-          state.pendingApproval = {
-            id: item.id,
-            resolve: (dec) => {
-              item.decision = dec === 'approved' ? 'approved' : 'denied';
-              state.pendingApproval = null;
-              emit(s, dec === 'approved' ? 'permission.approved' : 'permission.denied', { tool });
-              renderAll();
-              resolve(dec);
-            },
-          };
-        });
-      }
-
-      function playNotificationChime(kind = 'done') {
-        if (!state.settings || !state.settings.sound) return;
-        try {
-          const AudioCtx = window.AudioContext || window.webkitAudioContext;
-          if (!AudioCtx) return;
-          const ctx = new AudioCtx();
-          const osc = ctx.createOscillator();
-          const gain = ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.value = kind === 'approval' ? 660 : 520;
-          gain.gain.value = 0.04;
-          osc.connect(gain);
-          gain.connect(ctx.destination);
-          osc.start();
-          osc.stop(ctx.currentTime + 0.14);
-        } catch (_) {}
-      }
-
-      function mergeServerSession(localSess, serverSess) {
-        if (!serverSess) return;
-        const openById = new Map((localSess.items || []).map((it) => [it.id, it.open]));
-        if (serverSess.title) localSess.title = serverSess.title;
-        if (typeof serverSess.tokens === 'number') localSess.tokens = serverSess.tokens;
-        if (typeof serverSess.cost === 'number') localSess.cost = serverSess.cost;
-        if (typeof serverSess.iterations === 'number') localSess.iterations = serverSess.iterations;
-        if (typeof serverSess.maxIterations === 'number') localSess.maxIterations = serverSess.maxIterations;
-        if (serverSess.gateStatus) localSess.gateStatus = serverSess.gateStatus;
-        if (serverSess.runtimeMode) localSess.runtimeMode = serverSess.runtimeMode;
-        if (Object.prototype.hasOwnProperty.call(serverSess, 'worktreeBranch')) {
-          localSess.worktreeBranch = serverSess.worktreeBranch || null;
-        }
-        if (Array.isArray(serverSess.plan)) localSess.plan = serverSess.plan;
-        if (Array.isArray(serverSess.diffs)) localSess.diffs = serverSess.diffs;
-        if (Array.isArray(serverSess.events)) localSess.events = serverSess.events;
-        if (Array.isArray(serverSess.items)) {
-          localSess.items = serverSess.items.map((it) =>
-            openById.has(it.id) ? { ...it, open: openById.get(it.id) } : it
-          );
-        }
-        const pendingAp = (localSess.items || []).find((it) => it.kind === 'approval' && !it.decision);
-        if (pendingAp && (!state.pendingApproval || state.pendingApproval.id !== pendingAp.id)) {
-          state.pendingApproval = {
-            id: pendingAp.id,
-            resolve: (dec) => {
-              if (dec === 'cancelled') return;
-              const normalized = dec === 'approved' ? 'approved' : 'denied';
-              pendingAp.decision = normalized;
-              state.pendingApproval = null;
-              renderAll();
-              resolveApproval(localSess.id, pendingAp.id, normalized).catch((err) => {
-                toast(`Lỗi gửi xác nhận: ${err.message}`);
-              });
-            },
-          };
-        } else if (!pendingAp && state.pendingApproval) {
-          state.pendingApproval = null;
-        }
-      }
-
-      async function runBackendFlow(s, prompt, attached, uploadedItems = []) {
-        state.running = true;
-        state.abortController = new AbortController();
-        const displayFiles = [
-          ...attached,
-          ...uploadedItems.map((u) => (u.isImage ? `[img] ${u.filename || u.label}` : u.filename || u.label)),
-        ];
-        const uploadIds = uploadedItems.map((u) => u.uploadId).filter(Boolean);
-        const userItem = { id: uid('u'), kind: 'user', mode: state.mode, files: displayFiles, text: prompt };
-        if (!s.items.length) s.title = prompt.slice(0, 36) + (prompt.length > 36 ? '…' : '');
-        s.updatedAt = 'vừa xong';
-        s.items.push(userItem);
-        renderAll();
-
-        let activeAssistant = null;
-        let syncing = false;
-        const pollTimer = setInterval(async () => {
-          if (!state.running || syncing) return;
-          syncing = true;
-          try {
-            const snap = await fetchSession(s.id);
-            if (!state.running) return;
-            const prevSig = `${s.items.length}:${s.events.length}:${JSON.stringify(s.items[s.items.length - 1] || {})}`;
-            mergeServerSession(s, snap);
-            const nextSig = `${s.items.length}:${s.events.length}:${JSON.stringify(s.items[s.items.length - 1] || {})}`;
-            if (prevSig !== nextSig) renderAll();
-          } catch (_) {
-          } finally {
-            syncing = false;
-          }
-        }, 400);
-
-        try {
-          await sendPromptStream({
-            sessionId: s.id,
-            prompt,
-            mode: state.mode,
-            model: state.model,
-            policy: state.policy,
-            files: attached,
-            uploads: uploadIds,
-            signal: state.abortController.signal,
-            onEvent: (frame) => {
-              if (!frame || !frame.type) return;
-              const evType = frame.type;
-              const p = frame.payload || {};
-              s.events.push({ ts: frame.ts || new Date().toTimeString().slice(0, 8), type: evType, payload: p });
-
-              if (evType === 'agent.start') {
-                if (p.title) s.title = p.title;
-                if (p.runtimeMode) s.runtimeMode = p.runtimeMode;
-                if (Object.prototype.hasOwnProperty.call(p, 'worktreeBranch')) s.worktreeBranch = p.worktreeBranch || null;
-                if (p.userItem && p.userItem.id) userItem.id = p.userItem.id;
-              } else if (evType === 'agent.turn_started') {
-                if (typeof p.iteration === 'number') s.iterations = p.iteration;
-                if (typeof p.maxIterations === 'number') s.maxIterations = p.maxIterations;
-              } else if (evType === 'tool.started') {
-                const tid = p.id || uid('t');
-                if (!s.items.some((x) => x.id === tid)) {
-                  s.items.push({
-                    id: tid,
-                    kind: 'tool',
-                    verb: p.verb || p.tool || 'Tool',
-                    target: p.target || '',
-                    status: 'running',
-                    ms: 0,
-                    input: p.input || {},
-                    output: '',
-                    open: false,
-                  });
-                }
-              } else if (evType === 'tool.finished') {
-                const target = s.items.find((x) => x.id === p.id);
-                if (target) {
-                  target.status = p.status || (p.isError ? 'denied' : 'done');
-                  target.ms = p.ms || 1;
-                  target.output = p.output || '';
-                }
-              } else if (evType === 'permission.requested') {
-                const apId = p.approvalId || uid('ap');
-                let apItem = s.items.find((x) => x.id === apId);
-                if (!apItem) {
-                  apItem = {
-                    id: apId,
-                    kind: 'approval',
-                    tool: p.tool || 'run_shell',
-                    command: p.command || '',
-                    riskLevel: p.riskLevel || 'low',
-                    riskReason: p.riskReason || '',
-                    decision: null,
-                  };
-                  s.items.push(apItem);
-                } else {
-                  if (p.riskLevel) apItem.riskLevel = p.riskLevel;
-                  if (p.riskReason) apItem.riskReason = p.riskReason;
-                }
-                playNotificationChime('approval');
-                state.pendingApproval = {
-                  id: apId,
-                  resolve: (dec) => {
-                    if (dec === 'cancelled') return;
-                    const normalized = dec === 'approved' ? 'approved' : 'denied';
-                    apItem.decision = normalized;
-                    state.pendingApproval = null;
-                    renderAll();
-                    resolveApproval(s.id, apId, normalized).catch((err) => {
-                      toast(`Lỗi gửi xác nhận: ${err.message}`);
-                    });
-                  },
-                };
-              } else if (evType === 'permission.resolved') {
-                const ap = s.items.find((x) => x.id === p.approvalId);
-                if (ap) ap.decision = p.decision;
-                if (state.pendingApproval && state.pendingApproval.id === p.approvalId) {
-                  state.pendingApproval = null;
-                }
-              } else if (evType === 'agent.text_delta') {
-                const aid = p.id || uid('a');
-                activeAssistant = s.items.find((x) => x.id === aid) || activeAssistant;
-                if (!activeAssistant || (p.id && activeAssistant.id !== p.id)) {
-                  activeAssistant = { id: aid, kind: 'assistant', text: '', streaming: true };
-                  s.items.push(activeAssistant);
-                }
-                activeAssistant.text += p.delta || '';
-              } else if (evType === 'llm.usage') {
-                if (typeof p.tokens === 'number') s.tokens = p.tokens;
-                if (typeof p.cost === 'number') s.cost = p.cost;
-              } else if (evType === 'agent.plan_created' && Array.isArray(p.plan)) {
-                s.plan = p.plan;
-              } else if (evType === 'subagent.spawned' && p.id) {
-                if (!s.items.some((x) => x.id === p.id)) {
-                  s.items.push({
-                    id: p.id,
-                    kind: 'subagent',
-                    name: p.name || 'subagent',
-                    task: p.task || '',
-                    status: p.status || 'running',
-                    steps: Array.isArray(p.steps) ? p.steps : [],
-                  });
-                }
-              } else if (evType === 'subagent.finished' && p.id) {
-                const target = s.items.find((x) => x.id === p.id);
-                if (target) {
-                  target.status = p.status || 'done';
-                  if (Array.isArray(p.steps)) target.steps = p.steps;
-                }
-              } else if (evType === 'verification.completed') {
-                if (p.gateStatus) s.gateStatus = p.gateStatus;
-                if (p.item && !s.items.some((x) => x.id === p.item.id)) s.items.push(p.item);
-              } else if (evType === 'session.title_updated' && p.title) {
-                s.title = p.title;
-              } else if (evType === 'agent.done') {
-                if (activeAssistant) activeAssistant.streaming = false;
-                if (p.title) s.title = p.title;
-                if (p.runtimeMode) s.runtimeMode = p.runtimeMode;
-                if (Object.prototype.hasOwnProperty.call(p, 'worktreeBranch')) s.worktreeBranch = p.worktreeBranch || null;
-                if (typeof p.tokens === 'number') s.tokens = p.tokens;
-                if (typeof p.cost === 'number') s.cost = p.cost;
-                if (typeof p.iterations === 'number') s.iterations = p.iterations;
-                if (p.gateStatus) s.gateStatus = p.gateStatus;
-                if (Array.isArray(p.diffs)) s.diffs = p.diffs;
-                playNotificationChime('done');
-              } else if (evType === 'agent.error') {
-                if (activeAssistant) activeAssistant.streaming = false;
-                s.items.push({ id: uid('sys'), kind: 'system', text: `Lỗi: ${p.error || 'Unknown error'}` });
-              }
-              renderAll();
-            },
-          });
-        } catch (err) {
-          if (err && err.name !== 'AbortError') {
-            s.items.push({ id: uid('sys'), kind: 'system', text: `Lỗi kết nối server: ${err.message}` });
-          }
-        } finally {
-          clearInterval(pollTimer);
-          try {
-            const finalSnap = await fetchSession(s.id);
-            mergeServerSession(s, finalSnap);
-          } catch (_) {}
-          if (activeAssistant) activeAssistant.streaming = false;
-          s.items.forEach((it) => { if (it.streaming) it.streaming = false; });
-          state.abortController = null;
-          state.pendingApproval = null;
-          state.running = false;
-          renderAll();
-          refreshDiffsFromBackend();
-        }
-      }
-
-      async function runFlow(prompt, cmd = null) {
-        if (state.running) return;
-        const s = cur();
-        if (cmd === 'compact') {
-          if (state.backendConnected) {
-            try {
-              const updated = await compactSession(s.id);
-              Object.assign(s, updated);
-              renderAll();
-              toast('Đã nén context');
-            } catch (err) {
-              toast(`Lỗi nén context: ${err.message}`);
-            }
-            return;
-          }
-          const before = s.tokens;
-          s.tokens = Math.max(450, Math.round(before * 0.35));
-          s.items.push({ id: uid('sys'), kind: 'system', text: `Đã nén context: ${before.toLocaleString()} → ${s.tokens.toLocaleString()} tokens.` });
-          emit(s, 'context.compacted', { before, after: s.tokens });
-          renderAll();
-          return;
-        }
-
-        const attached = [...state.attachedFiles];
-        const uploadedItems = [...state.uploadedFiles];
-        state.attachedFiles = [];
-        state.uploadedFiles = [];
-        renderAttachedBar();
-        if (state.backendConnected) {
-          await runBackendFlow(s, prompt, attached, uploadedItems);
-          return;
-        }
-
-        if (!s.items.length) s.title = prompt.slice(0, 32) + (prompt.length > 32 ? '…' : '');
-        s.updatedAt = 'vừa xong';
-        s.items.push({ id: uid('u'), kind: 'user', mode: state.mode, files: attached, text: prompt });
-        state.running = true;
-        emit(s, 'agent.start', { mode: state.mode, model: state.model, attached });
-        renderAll();
-
-        const lower = prompt.toLowerCase();
-        const sc =
-          cmd ||
-          (lower.includes('subagent') || lower.includes('delegate')
-            ? 'delegate'
-            : lower.includes('audit') || lower.includes('mcp')
-            ? 'audit'
-            : 'fix');
-
-        try {
-          if (sc === 'fix') {
-            s.plan = [
-              { label: 'Đọc retry_policy.py', status: 'active' },
-              { label: 'Áp dụng patch hủy async', status: 'pending' },
-              { label: 'Chạy TestGateVerifier', status: 'pending' },
-            ];
-            renderPlanStrip();
-            await wait(300);
-            if (!state.running) return;
-            s.items.push({
-              id: uid('th'),
-              kind: 'thought',
-              duration: '0.9s',
-              open: false,
-              text: 'Hàm sleep_backoff chưa kiểm tra cancel_event trong lúc chờ async. Cần đổi sang asyncio.wait_for và xác nhận bằng pytest.',
-            });
-            s.items.push({
-              id: uid('t'),
-              kind: 'tool',
-              verb: 'Read',
-              target: 'kinetic_sdk/agent/retry_policy.py',
-              status: 'done',
-              ms: 17,
-              input: { path: 'kinetic_sdk/agent/retry_policy.py' },
-              output: 'def sleep_backoff(delay, cancel_event): time.sleep(delay)',
-              open: false,
-            });
-            s.plan[0].status = 'done';
-            s.plan[1].status = 'active';
-            s.iterations += 1;
-            s.tokens += 540;
-            s.cost += 0.0024;
-            renderAll();
-
-            await wait(380);
-            if (!state.running) return;
-            const diffLines = [
-              '@@ -12,4 +12,7 @@ async def sleep_backoff_async(',
-              '-    await asyncio.sleep(delay)',
-              '-    return True',
-              '+    try:',
-              '+        await asyncio.wait_for(cancel_event.wait(), timeout=delay)',
-              '+        return False',
-              '+    except asyncio.TimeoutError:',
-              '+        return True',
-            ];
-            s.items.push({
-              id: uid('t'),
-              kind: 'tool',
-              verb: 'Patch',
-              target: 'kinetic_sdk/agent/retry_policy.py',
-              status: 'done',
-              ms: 29,
-              add: 5,
-              del: 2,
-              diff: diffLines,
-              open: true,
-            });
-            const existingDiff = s.diffs.find((d) => d.file === 'kinetic_sdk/agent/retry_policy.py');
-            if (!existingDiff) {
-              s.diffs.push({ file: 'kinetic_sdk/agent/retry_policy.py', add: 5, del: 2, lines: diffLines });
-            }
-            s.plan[1].status = 'done';
-            s.plan[2].status = 'active';
-            s.iterations += 1;
-            emit(s, 'tool.result', { tool: 'apply_patch', file: 'kinetic_sdk/agent/retry_policy.py' });
-            switchPanelTab('changes');
-            renderAll();
-
-            const dec = await askApproval(s, 'run_shell', 'pytest -q tests/test_agent_async_parity.py && ruff check .');
-            if (!state.running || dec === 'cancelled') return;
-
-            if (dec === 'denied') {
-              await streamText(s, 'Đã giữ bản vá trong tab **Diff**, nhưng bỏ qua chạy `pytest` vì bạn đã từ chối quyền shell.');
-            } else {
-              s.gateStatus = 'RUNNING';
-              renderHeader();
-              await wait(600);
-              if (!state.running) return;
-              s.gateStatus = 'PASS';
-              s.plan[2].status = 'done';
-              s.items.push({
-                id: uid('tg'),
-                kind: 'testgate',
-                attempt: '1/2',
-                status: 'pass',
-                open: false,
-                commands: [
-                  { cmd: 'pytest -q tests/test_agent_async_parity.py', exit: 0, tail: '19 passed in 0.38s' },
-                  { cmd: 'ruff check .', exit: 0, tail: 'All checks passed!' },
-                ],
-              });
-              state.terminal.push({ cmd: 'pytest -q tests/test_agent_async_parity.py', out: '19 passed in 0.38s' });
-              s.iterations += 1;
-              s.tokens += 860;
-              s.cost += 0.0038;
-              emit(s, 'verification.passed', { gate: 'TestGateVerifier' });
-              renderAll();
-              await streamText(s, 'Đã vá xong `retry_policy.py` (xem diff chi tiết ở tab **Diff** bên phải) và pass **TestGateVerifier**.');
-            }
-          } else if (sc === 'delegate') {
-            s.plan = [
-              { label: 'Chạy @researcher', status: 'active' },
-              { label: 'Chạy @coder', status: 'pending' },
-            ];
-            renderPlanStrip();
-            await wait(320);
-            if (!state.running) return;
-            s.items.push({
-              id: uid('sub'),
-              kind: 'subagent',
-              name: 'researcher',
-              task: 'Xác định slice tiếp theo của ADR-0010',
-              status: '390ms',
-              steps: ['Đọc docs/architecture/0010-shared-agent-loop.md', 'Đề xuất port tool_batch và call_llm.'],
-            });
-            s.plan[0].status = 'done';
-            s.plan[1].status = 'active';
-            emit(s, 'subagent.completed', { name: 'researcher' });
-            renderAll();
-
-            await wait(420);
-            if (!state.running) return;
-            s.items.push({
-              id: uid('sub'),
-              kind: 'subagent',
-              name: 'coder',
-              task: 'Thiết kế effect tuple cho tool_batch',
-              status: '480ms',
-              steps: ['Yield ("run_tools", calls, timeout) từ loop_steps.py'],
-            });
-            s.plan[1].status = 'done';
-            s.iterations += 2;
-            s.tokens += 1180;
-            s.cost += 0.0052;
-            emit(s, 'subagent.completed', { name: 'coder' });
-            renderAll();
-            await streamText(s, 'Cả hai subagent đã hoàn tất: ưu tiên tách `tool_batch` sang `loop_steps.py` để giảm thêm ~140 dòng trùng lặp giữa `Agent` và `AsyncAgent`.');
-          } else {
-            await wait(280);
-            if (!state.running) return;
-            s.items.push({
-              id: uid('t'),
-              kind: 'tool',
-              verb: 'Grep',
-              target: 'require_tenant_scope|authorized= (kinetic_sdk/agent)',
-              status: 'done',
-              ms: 14,
-              input: { pattern: 'require_tenant_scope|authorized=' },
-              output: 'enterprise_security/security.py:142: require_tenant_scope=True\nintegrations/integrations.py:218: # caller boolean removed',
-              open: false,
-            });
-            s.iterations += 1;
-            s.tokens += 520;
-            s.cost += 0.0022;
-            emit(s, 'tool.result', { tool: 'grep_contents', matches: 2 });
-            renderAll();
-            await streamText(s, 'Audit nhanh bảo mật **Gow**:\n- **MCP & A2A**: đã bỏ cờ `allowed=True`/`authorized=True` từ caller; thiếu `authorizer` tự động **DENY**.\n- **Tenant isolation**: tài nguyên chưa đăng ký bị chặn fail-closed.');
-          }
-          if (state.running) emit(s, 'agent.done', { tokens: s.tokens });
-        } finally {
-          state.running = false;
-          renderAll();
-        }
-      }
-
+  // --- src/settings.js ---
+// Command palette, custom pickers, i18n/theme & Settings modal
       // -------------------- Command Palette & Settings --------------------
       const COMMANDS = [
         { label: 'Tạo phiên mới', hint: 'Session', action: () => $('new-session-btn').click() },
@@ -2579,6 +2233,559 @@ async function sendPromptStream({
         }
       }
 
+
+
+  // --- src/app.js ---
+
+
+
+
+
+
+
+      // -------------------- Agent Execution (Live SSE + Offline Fallback) --------------------
+      function wait(ms) {
+        return new Promise((resolve) => {
+          const t = setTimeout(() => {
+            state.timers = state.timers.filter((x) => x !== t);
+            resolve();
+          }, ms);
+          state.timers.push(t);
+        });
+      }
+
+      function cancelRun() {
+        state.timers.forEach((t) => clearTimeout(t));
+        state.timers = [];
+        const s = cur();
+        if (state.backendConnected) {
+          if (state.abortController) {
+            state.abortController.abort();
+            state.abortController = null;
+          }
+          cancelSessionRun(s.id).catch(() => {});
+        }
+        if (state.pendingApproval) {
+          state.pendingApproval.resolve('cancelled');
+          state.pendingApproval = null;
+        }
+        state.running = false;
+        s.items.forEach((it) => {
+          if (it.streaming) it.streaming = false;
+          if (it.status === 'running') it.status = 'denied';
+        });
+        s.items.push({ id: uid('sys'), kind: 'system', text: 'Đã dừng lượt chạy.' });
+        emit(s, 'agent.cancelled', { reason: 'user' });
+        renderAll();
+      }
+
+      async function streamText(s, fullText) {
+        const msg = { id: uid('a'), kind: 'assistant', text: '', streaming: true };
+        s.items.push(msg);
+        renderTimeline();
+        const words = fullText.split(' ');
+        for (let i = 0; i < words.length; i++) {
+          if (!state.running) return;
+          msg.text += (i === 0 ? '' : ' ') + words[i];
+          if (i % 3 === 0 || i === words.length - 1) renderTimeline();
+          await wait(20);
+        }
+        msg.streaming = false;
+        renderTimeline();
+      }
+
+      async function askApproval(s, tool, command) {
+        if (state.policy === 'auto') {
+          emit(s, 'permission.auto_allowed', { tool, command });
+          return 'approved';
+        }
+        const item = { id: uid('ap'), kind: 'approval', tool, command, decision: null };
+        s.items.push(item);
+        emit(s, 'permission.requested', { tool, command });
+        renderAll();
+        return new Promise((resolve) => {
+          state.pendingApproval = {
+            id: item.id,
+            resolve: (dec) => {
+              item.decision = dec === 'approved' ? 'approved' : 'denied';
+              state.pendingApproval = null;
+              emit(s, dec === 'approved' ? 'permission.approved' : 'permission.denied', { tool });
+              renderAll();
+              resolve(dec);
+            },
+          };
+        });
+      }
+
+      function playNotificationChime(kind = 'done') {
+        if (!state.settings || !state.settings.sound) return;
+        try {
+          const AudioCtx = window.AudioContext || window.webkitAudioContext;
+          if (!AudioCtx) return;
+          const ctx = new AudioCtx();
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.type = 'sine';
+          osc.frequency.value = kind === 'approval' ? 660 : 520;
+          gain.gain.value = 0.04;
+          osc.connect(gain);
+          gain.connect(ctx.destination);
+          osc.start();
+          osc.stop(ctx.currentTime + 0.14);
+        } catch (_) {}
+      }
+
+      function mergeServerSession(localSess, serverSess) {
+        if (!serverSess) return;
+        const openById = new Map((localSess.items || []).map((it) => [it.id, it.open]));
+        if (serverSess.title) localSess.title = serverSess.title;
+        if (typeof serverSess.tokens === 'number') localSess.tokens = serverSess.tokens;
+        if (typeof serverSess.cost === 'number') localSess.cost = serverSess.cost;
+        if (typeof serverSess.iterations === 'number') localSess.iterations = serverSess.iterations;
+        if (typeof serverSess.maxIterations === 'number') localSess.maxIterations = serverSess.maxIterations;
+        if (serverSess.gateStatus) localSess.gateStatus = serverSess.gateStatus;
+        if (serverSess.runtimeMode) localSess.runtimeMode = serverSess.runtimeMode;
+        if (Object.prototype.hasOwnProperty.call(serverSess, 'worktreeBranch')) {
+          localSess.worktreeBranch = serverSess.worktreeBranch || null;
+        }
+        if (Array.isArray(serverSess.plan)) localSess.plan = serverSess.plan;
+        if (Array.isArray(serverSess.diffs)) localSess.diffs = serverSess.diffs;
+        if (Array.isArray(serverSess.events)) localSess.events = serverSess.events;
+        if (Array.isArray(serverSess.items)) {
+          localSess.items = serverSess.items.map((it) =>
+            openById.has(it.id) ? { ...it, open: openById.get(it.id) } : it
+          );
+        }
+        const pendingAp = (localSess.items || []).find((it) => it.kind === 'approval' && !it.decision);
+        if (pendingAp && (!state.pendingApproval || state.pendingApproval.id !== pendingAp.id)) {
+          state.pendingApproval = {
+            id: pendingAp.id,
+            resolve: (dec) => {
+              if (dec === 'cancelled') return;
+              const normalized = dec === 'approved' ? 'approved' : 'denied';
+              pendingAp.decision = normalized;
+              state.pendingApproval = null;
+              renderAll();
+              resolveApproval(localSess.id, pendingAp.id, normalized).catch((err) => {
+                toast(`Lỗi gửi xác nhận: ${err.message}`);
+              });
+            },
+          };
+        } else if (!pendingAp && state.pendingApproval) {
+          state.pendingApproval = null;
+        }
+      }
+
+      async function runBackendFlow(s, prompt, attached, uploadedItems = []) {
+        state.running = true;
+        state.abortController = new AbortController();
+        const displayFiles = [
+          ...attached,
+          ...uploadedItems.map((u) => (u.isImage ? `[img] ${u.filename || u.label}` : u.filename || u.label)),
+        ];
+        const uploadIds = uploadedItems.map((u) => u.uploadId).filter(Boolean);
+        const userItem = { id: uid('u'), kind: 'user', mode: state.mode, files: displayFiles, text: prompt };
+        if (!s.items.length) s.title = prompt.slice(0, 36) + (prompt.length > 36 ? '…' : '');
+        s.updatedAt = 'vừa xong';
+        s.items.push(userItem);
+        renderAll();
+
+        let activeAssistant = null;
+        let syncing = false;
+        const pollTimer = setInterval(async () => {
+          if (!state.running || syncing) return;
+          syncing = true;
+          try {
+            const snap = await fetchSession(s.id);
+            if (!state.running) return;
+            const prevSig = `${s.items.length}:${s.events.length}:${JSON.stringify(s.items[s.items.length - 1] || {})}`;
+            mergeServerSession(s, snap);
+            const nextSig = `${s.items.length}:${s.events.length}:${JSON.stringify(s.items[s.items.length - 1] || {})}`;
+            if (prevSig !== nextSig) renderAll();
+          } catch (_) {
+          } finally {
+            syncing = false;
+          }
+        }, 400);
+
+        try {
+          await sendPromptStream({
+            sessionId: s.id,
+            prompt,
+            mode: state.mode,
+            model: state.model,
+            policy: state.policy,
+            files: attached,
+            uploads: uploadIds,
+            signal: state.abortController.signal,
+            onEvent: (frame) => {
+              if (!frame || !frame.type) return;
+              const evType = frame.type;
+              const p = frame.payload || {};
+              s.events.push({ ts: frame.ts || new Date().toTimeString().slice(0, 8), type: evType, payload: p });
+
+              if (evType === 'agent.start') {
+                if (p.title) s.title = p.title;
+                if (p.runtimeMode) s.runtimeMode = p.runtimeMode;
+                if (Object.prototype.hasOwnProperty.call(p, 'worktreeBranch')) s.worktreeBranch = p.worktreeBranch || null;
+                if (p.userItem && p.userItem.id) userItem.id = p.userItem.id;
+              } else if (evType === 'agent.turn_started') {
+                if (typeof p.iteration === 'number') s.iterations = p.iteration;
+                if (typeof p.maxIterations === 'number') s.maxIterations = p.maxIterations;
+              } else if (evType === 'tool.started') {
+                const tid = p.id || uid('t');
+                if (!s.items.some((x) => x.id === tid)) {
+                  s.items.push({
+                    id: tid,
+                    kind: 'tool',
+                    verb: p.verb || p.tool || 'Tool',
+                    target: p.target || '',
+                    status: 'running',
+                    ms: 0,
+                    input: p.input || {},
+                    output: '',
+                    open: false,
+                  });
+                }
+              } else if (evType === 'tool.finished') {
+                const target = s.items.find((x) => x.id === p.id);
+                if (target) {
+                  target.status = p.status || (p.isError ? 'denied' : 'done');
+                  target.ms = p.ms || 1;
+                  target.output = p.output || '';
+                }
+              } else if (evType === 'permission.requested') {
+                const apId = p.approvalId || uid('ap');
+                let apItem = s.items.find((x) => x.id === apId);
+                if (!apItem) {
+                  apItem = {
+                    id: apId,
+                    kind: 'approval',
+                    tool: p.tool || 'run_shell',
+                    command: p.command || '',
+                    riskLevel: p.riskLevel || 'low',
+                    riskReason: p.riskReason || '',
+                    decision: null,
+                  };
+                  s.items.push(apItem);
+                } else {
+                  if (p.riskLevel) apItem.riskLevel = p.riskLevel;
+                  if (p.riskReason) apItem.riskReason = p.riskReason;
+                }
+                playNotificationChime('approval');
+                state.pendingApproval = {
+                  id: apId,
+                  resolve: (dec) => {
+                    if (dec === 'cancelled') return;
+                    const normalized = dec === 'approved' ? 'approved' : 'denied';
+                    apItem.decision = normalized;
+                    state.pendingApproval = null;
+                    renderAll();
+                    resolveApproval(s.id, apId, normalized).catch((err) => {
+                      toast(`Lỗi gửi xác nhận: ${err.message}`);
+                    });
+                  },
+                };
+              } else if (evType === 'permission.resolved') {
+                const ap = s.items.find((x) => x.id === p.approvalId);
+                if (ap) ap.decision = p.decision;
+                if (state.pendingApproval && state.pendingApproval.id === p.approvalId) {
+                  state.pendingApproval = null;
+                }
+              } else if (evType === 'agent.text_delta') {
+                const aid = p.id || uid('a');
+                activeAssistant = s.items.find((x) => x.id === aid) || activeAssistant;
+                if (!activeAssistant || (p.id && activeAssistant.id !== p.id)) {
+                  activeAssistant = { id: aid, kind: 'assistant', text: '', streaming: true };
+                  s.items.push(activeAssistant);
+                }
+                activeAssistant.text += p.delta || '';
+              } else if (evType === 'llm.usage') {
+                if (typeof p.tokens === 'number') s.tokens = p.tokens;
+                if (typeof p.cost === 'number') s.cost = p.cost;
+              } else if (evType === 'agent.plan_created' && Array.isArray(p.plan)) {
+                s.plan = p.plan;
+              } else if (evType === 'subagent.spawned' && p.id) {
+                if (!s.items.some((x) => x.id === p.id)) {
+                  s.items.push({
+                    id: p.id,
+                    kind: 'subagent',
+                    name: p.name || 'subagent',
+                    task: p.task || '',
+                    status: p.status || 'running',
+                    steps: Array.isArray(p.steps) ? p.steps : [],
+                  });
+                }
+              } else if (evType === 'subagent.finished' && p.id) {
+                const target = s.items.find((x) => x.id === p.id);
+                if (target) {
+                  target.status = p.status || 'done';
+                  if (Array.isArray(p.steps)) target.steps = p.steps;
+                }
+              } else if (evType === 'verification.completed') {
+                if (p.gateStatus) s.gateStatus = p.gateStatus;
+                if (p.item) {
+                  const existingTg = s.items.find((x) => x.id === p.item.id);
+                  if (existingTg) Object.assign(existingTg, p.item);
+                  else s.items.push(p.item);
+                }
+              } else if (evType === 'session.title_updated' && p.title) {
+                s.title = p.title;
+              } else if (evType === 'agent.done') {
+                if (activeAssistant) activeAssistant.streaming = false;
+                if (p.title) s.title = p.title;
+                if (p.runtimeMode) s.runtimeMode = p.runtimeMode;
+                if (Object.prototype.hasOwnProperty.call(p, 'worktreeBranch')) s.worktreeBranch = p.worktreeBranch || null;
+                if (typeof p.tokens === 'number') s.tokens = p.tokens;
+                if (typeof p.cost === 'number') s.cost = p.cost;
+                if (typeof p.iterations === 'number') s.iterations = p.iterations;
+                if (p.gateStatus) s.gateStatus = p.gateStatus;
+                if (Array.isArray(p.diffs)) s.diffs = p.diffs;
+                playNotificationChime('done');
+              } else if (evType === 'agent.error') {
+                if (activeAssistant) activeAssistant.streaming = false;
+                s.items.push({ id: uid('sys'), kind: 'system', text: `Lỗi: ${p.error || 'Unknown error'}` });
+              }
+              renderAll();
+            },
+          });
+        } catch (err) {
+          if (err && err.name !== 'AbortError') {
+            s.items.push({ id: uid('sys'), kind: 'system', text: `Lỗi kết nối server: ${err.message}` });
+          }
+        } finally {
+          clearInterval(pollTimer);
+          try {
+            const finalSnap = await fetchSession(s.id);
+            mergeServerSession(s, finalSnap);
+          } catch (_) {}
+          if (activeAssistant) activeAssistant.streaming = false;
+          s.items.forEach((it) => { if (it.streaming) it.streaming = false; });
+          state.abortController = null;
+          state.pendingApproval = null;
+          state.running = false;
+          renderAll();
+          refreshDiffsFromBackend();
+        }
+      }
+
+      async function runFlow(prompt, cmd = null) {
+        if (state.running) return;
+        const s = cur();
+        if (cmd === 'compact') {
+          if (state.backendConnected) {
+            try {
+              const updated = await compactSession(s.id);
+              Object.assign(s, updated);
+              renderAll();
+              toast('Đã nén context');
+            } catch (err) {
+              toast(`Lỗi nén context: ${err.message}`);
+            }
+            return;
+          }
+          const before = s.tokens;
+          s.tokens = Math.max(450, Math.round(before * 0.35));
+          s.items.push({ id: uid('sys'), kind: 'system', text: `Đã nén context: ${before.toLocaleString()} → ${s.tokens.toLocaleString()} tokens.` });
+          emit(s, 'context.compacted', { before, after: s.tokens });
+          renderAll();
+          return;
+        }
+
+        const attached = [...state.attachedFiles];
+        const uploadedItems = [...state.uploadedFiles];
+        state.attachedFiles = [];
+        state.uploadedFiles = [];
+        renderAttachedBar();
+        if (state.backendConnected) {
+          await runBackendFlow(s, prompt, attached, uploadedItems);
+          return;
+        }
+
+        if (!s.items.length) s.title = prompt.slice(0, 32) + (prompt.length > 32 ? '…' : '');
+        s.updatedAt = 'vừa xong';
+        s.items.push({ id: uid('u'), kind: 'user', mode: state.mode, files: attached, text: prompt });
+        state.running = true;
+        emit(s, 'agent.start', { mode: state.mode, model: state.model, attached });
+        renderAll();
+
+        const lower = prompt.toLowerCase();
+        const sc =
+          cmd ||
+          (lower.includes('subagent') || lower.includes('delegate')
+            ? 'delegate'
+            : lower.includes('audit') || lower.includes('mcp')
+            ? 'audit'
+            : 'fix');
+
+        try {
+          if (sc === 'fix') {
+            s.plan = [
+              { label: 'Đọc retry_policy.py', status: 'active' },
+              { label: 'Áp dụng patch hủy async', status: 'pending' },
+              { label: 'Chạy TestGateVerifier', status: 'pending' },
+            ];
+            renderPlanStrip();
+            await wait(300);
+            if (!state.running) return;
+            s.items.push({
+              id: uid('th'),
+              kind: 'thought',
+              duration: '0.9s',
+              open: false,
+              text: 'Hàm sleep_backoff chưa kiểm tra cancel_event trong lúc chờ async. Cần đổi sang asyncio.wait_for và xác nhận bằng pytest.',
+            });
+            s.items.push({
+              id: uid('t'),
+              kind: 'tool',
+              verb: 'Read',
+              target: 'kinetic_sdk/agent/retry_policy.py',
+              status: 'done',
+              ms: 17,
+              input: { path: 'kinetic_sdk/agent/retry_policy.py' },
+              output: 'def sleep_backoff(delay, cancel_event): time.sleep(delay)',
+              open: false,
+            });
+            s.plan[0].status = 'done';
+            s.plan[1].status = 'active';
+            s.iterations += 1;
+            s.tokens += 540;
+            s.cost += 0.0024;
+            renderAll();
+
+            await wait(380);
+            if (!state.running) return;
+            const diffLines = [
+              '@@ -12,4 +12,7 @@ async def sleep_backoff_async(',
+              '-    await asyncio.sleep(delay)',
+              '-    return True',
+              '+    try:',
+              '+        await asyncio.wait_for(cancel_event.wait(), timeout=delay)',
+              '+        return False',
+              '+    except asyncio.TimeoutError:',
+              '+        return True',
+            ];
+            s.items.push({
+              id: uid('t'),
+              kind: 'tool',
+              verb: 'Patch',
+              target: 'kinetic_sdk/agent/retry_policy.py',
+              status: 'done',
+              ms: 29,
+              add: 5,
+              del: 2,
+              diff: diffLines,
+              open: true,
+            });
+            const existingDiff = s.diffs.find((d) => d.file === 'kinetic_sdk/agent/retry_policy.py');
+            if (!existingDiff) {
+              s.diffs.push({ file: 'kinetic_sdk/agent/retry_policy.py', add: 5, del: 2, lines: diffLines });
+            }
+            s.plan[1].status = 'done';
+            s.plan[2].status = 'active';
+            s.iterations += 1;
+            emit(s, 'tool.result', { tool: 'apply_patch', file: 'kinetic_sdk/agent/retry_policy.py' });
+            switchPanelTab('changes');
+            renderAll();
+
+            const dec = await askApproval(s, 'run_shell', 'pytest -q tests/test_agent_async_parity.py && ruff check .');
+            if (!state.running || dec === 'cancelled') return;
+
+            if (dec === 'denied') {
+              await streamText(s, 'Đã giữ bản vá trong tab **Diff**, nhưng bỏ qua chạy `pytest` vì bạn đã từ chối quyền shell.');
+            } else {
+              s.gateStatus = 'RUNNING';
+              renderHeader();
+              await wait(600);
+              if (!state.running) return;
+              s.gateStatus = 'PASS';
+              s.plan[2].status = 'done';
+              s.items.push({
+                id: uid('tg'),
+                kind: 'testgate',
+                attempt: '1/2',
+                status: 'pass',
+                open: false,
+                commands: [
+                  { cmd: 'pytest -q tests/test_agent_async_parity.py', exit: 0, tail: '19 passed in 0.38s' },
+                  { cmd: 'ruff check .', exit: 0, tail: 'All checks passed!' },
+                ],
+              });
+              state.terminal.push({ cmd: 'pytest -q tests/test_agent_async_parity.py', out: '19 passed in 0.38s' });
+              s.iterations += 1;
+              s.tokens += 860;
+              s.cost += 0.0038;
+              emit(s, 'verification.passed', { gate: 'TestGateVerifier' });
+              renderAll();
+              await streamText(s, 'Đã vá xong `retry_policy.py` (xem diff chi tiết ở tab **Diff** bên phải) và pass **TestGateVerifier**.');
+            }
+          } else if (sc === 'delegate') {
+            s.plan = [
+              { label: 'Chạy @researcher', status: 'active' },
+              { label: 'Chạy @coder', status: 'pending' },
+            ];
+            renderPlanStrip();
+            await wait(320);
+            if (!state.running) return;
+            s.items.push({
+              id: uid('sub'),
+              kind: 'subagent',
+              name: 'researcher',
+              task: 'Xác định slice tiếp theo của ADR-0010',
+              status: '390ms',
+              steps: ['Đọc docs/architecture/0010-shared-agent-loop.md', 'Đề xuất port tool_batch và call_llm.'],
+            });
+            s.plan[0].status = 'done';
+            s.plan[1].status = 'active';
+            emit(s, 'subagent.completed', { name: 'researcher' });
+            renderAll();
+
+            await wait(420);
+            if (!state.running) return;
+            s.items.push({
+              id: uid('sub'),
+              kind: 'subagent',
+              name: 'coder',
+              task: 'Thiết kế effect tuple cho tool_batch',
+              status: '480ms',
+              steps: ['Yield ("run_tools", calls, timeout) từ loop_steps.py'],
+            });
+            s.plan[1].status = 'done';
+            s.iterations += 2;
+            s.tokens += 1180;
+            s.cost += 0.0052;
+            emit(s, 'subagent.completed', { name: 'coder' });
+            renderAll();
+            await streamText(s, 'Cả hai subagent đã hoàn tất: ưu tiên tách `tool_batch` sang `loop_steps.py` để giảm thêm ~140 dòng trùng lặp giữa `Agent` và `AsyncAgent`.');
+          } else {
+            await wait(280);
+            if (!state.running) return;
+            s.items.push({
+              id: uid('t'),
+              kind: 'tool',
+              verb: 'Grep',
+              target: 'require_tenant_scope|authorized= (kinetic_sdk/agent)',
+              status: 'done',
+              ms: 14,
+              input: { pattern: 'require_tenant_scope|authorized=' },
+              output: 'enterprise_security/security.py:142: require_tenant_scope=True\nintegrations/integrations.py:218: # caller boolean removed',
+              open: false,
+            });
+            s.iterations += 1;
+            s.tokens += 520;
+            s.cost += 0.0022;
+            emit(s, 'tool.result', { tool: 'grep_contents', matches: 2 });
+            renderAll();
+            await streamText(s, 'Audit nhanh bảo mật **Gow**:\n- **MCP & A2A**: đã bỏ cờ `allowed=True`/`authorized=True` từ caller; thiếu `authorizer` tự động **DENY**.\n- **Tenant isolation**: tài nguyên chưa đăng ký bị chặn fail-closed.');
+          }
+          if (state.running) emit(s, 'agent.done', { tokens: s.tokens });
+        } finally {
+          state.running = false;
+          renderAll();
+        }
+      }
+
+
       // -------------------- Event Listeners --------------------
       function closeMenus() {
         $('slash-menu').classList.add('hidden');
@@ -2735,23 +2942,57 @@ async function sendPromptStream({
         if (cp) copyText(decodeURIComponent(cp.getAttribute('data-copy-code')), 'Đã copy code');
       });
 
-      // Terminal command runner (live TerminalTool via /api/terminal with offline fallback)
+      // Terminal command runner (live PTY WebSocket or TerminalTool /api/terminal with offline fallback)
+      if ($('pty-mode-toggle')) {
+        $('pty-mode-toggle').addEventListener('click', () => {
+          if (state.ptyMode) {
+            state.ptyMode = false;
+            disconnectPtyTerminal();
+            renderWorkspacePanel();
+          } else {
+            connectPtyTerminal();
+          }
+        });
+      }
+      if ($('pty-ctrlc-btn')) {
+        $('pty-ctrlc-btn').addEventListener('click', () => {
+          if (state.ptyMode && sendPtyInput('\x03')) return;
+          toast('PTY chưa kết nối.');
+        });
+      }
+      if ($('term-clear-btn')) {
+        $('term-clear-btn').addEventListener('click', () => {
+          if (state.ptyMode) state.ptyOutput = '';
+          else state.terminal = [];
+          renderWorkspacePanel();
+        });
+      }
       $('term-input').addEventListener('keydown', async (e) => {
+        if (e.key === 'c' && e.ctrlKey && state.ptyMode) {
+          e.preventDefault();
+          sendPtyInput('\x03');
+          return;
+        }
         if (e.key !== 'Enter') return;
-        const cmd = e.target.value.trim();
-        if (!cmd) return;
+        const cmd = e.target.value;
         e.target.value = '';
-        if (cmd === 'clear') { state.terminal = []; renderWorkspacePanel(); return; }
+        if (state.ptyMode && state.ptyConnected) {
+          sendPtyInput(`${cmd}\n`);
+          return;
+        }
+        const trimmed = cmd.trim();
+        if (!trimmed) return;
+        if (trimmed === 'clear') { state.terminal = []; renderWorkspacePanel(); return; }
 
         if (state.backendConnected) {
-          const entry = { cmd, out: 'Đang chạy...' };
+          const entry = { cmd: trimmed, out: 'Đang chạy...' };
           state.terminal.push(entry);
           renderWorkspacePanel();
           try {
-            const res = await runTerminal(cmd);
+            const res = await runTerminal(trimmed);
             const body = (res.output || '').trim();
             entry.out = body || `(exit ${res.exitCode})`;
-            if (res.exitCode !== 0 && !entry.out.includes(`exit`)) {
+            if (res.exitCode !== 0 && !entry.out.includes('exit')) {
               entry.out += `\n[exit ${res.exitCode}]`;
             }
             renderWorkspacePanel();
@@ -2763,12 +3004,12 @@ async function sendPromptStream({
           return;
         }
 
-        let out = `sh: simulated output for "${cmd}"`;
-        if (cmd.startsWith('pytest')) out = '28 passed in 0.41s';
-        else if (cmd.startsWith('ruff')) out = 'All checks passed!';
-        else if (cmd.startsWith('git status')) out = cur().diffs.length ? cur().diffs.map((d) => `M  ${d.file}`).join('\n') : 'nothing to commit, working tree clean';
-        else if (cmd === 'ls') out = WORKSPACE_FILES.map((f) => f.path).join('\n');
-        state.terminal.push({ cmd, out });
+        let out = `sh: simulated output for "${trimmed}"`;
+        if (trimmed.startsWith('pytest')) out = '28 passed in 0.41s';
+        else if (trimmed.startsWith('ruff')) out = 'All checks passed!';
+        else if (trimmed.startsWith('git status')) out = cur().diffs.length ? cur().diffs.map((d) => `M  ${d.file}`).join('\n') : 'nothing to commit, working tree clean';
+        else if (trimmed === 'ls') out = WORKSPACE_FILES.map((f) => f.path).join('\n');
+        state.terminal.push({ cmd: trimmed, out });
         renderWorkspacePanel();
       });
 
@@ -2777,12 +3018,73 @@ async function sendPromptStream({
         b.addEventListener('click', () => {
           const tab = b.getAttribute('data-ptab');
           switchPanelTab(tab);
-          if (tab === 'changes') refreshDiffsFromBackend();
+          if (tab === 'changes') { refreshDiffsFromBackend(); refreshGitBranches(); }
           if (tab === 'files' && state.selectedFile) loadWorkspaceFile(state.selectedFile);
           if (tab === 'events' && state.eventsViewMode === 'audit') loadAuditEntries();
         });
       });
+      $('pane-changes').addEventListener('change', async (e) => {
+        const sel = e.target.closest('#git-branch-select');
+        if (!sel) return;
+        const target = sel.value;
+        if (!target || target === state.branch) return;
+        if (!state.backendConnected) { toast('Cần kết nối backend để đổi nhánh'); return; }
+        try {
+          const res = await checkoutGitBranch(target, false);
+          state.branch = res.branch || target;
+          await refreshGitBranches();
+          await refreshDiffsFromBackend();
+          toast(`Đã chuyển sang nhánh ${state.branch}`);
+        } catch (err) {
+          toast(`Lỗi đổi nhánh: ${err.message}`);
+          sel.value = state.branch;
+        }
+      });
       $('pane-changes').addEventListener('click', async (e) => {
+        const stageBtn = e.target.closest('.diff-stage-btn');
+        if (stageBtn) {
+          const fpath = stageBtn.getAttribute('data-stage-file');
+          const unstage = stageBtn.getAttribute('data-staged') === '1';
+          if (!fpath) return;
+          if (!state.backendConnected) { toast('Cần kết nối backend để stage'); return; }
+          try {
+            await stageGitFiles([fpath], unstage);
+            await refreshDiffsFromBackend();
+            toast(unstage ? `Đã unstage ${fpath}` : `Đã stage ${fpath}`);
+          } catch (err) {
+            toast(`Lỗi stage: ${err.message}`);
+          }
+          return;
+        }
+        const newBrBtn = e.target.closest('#git-new-branch-btn');
+        if (newBrBtn) {
+          if (!state.backendConnected) { toast('Cần kết nối backend để tạo nhánh'); return; }
+          const name = window.prompt('Tên nhánh mới (vd: feat/my-change):');
+          if (!name || !name.trim()) return;
+          try {
+            const res = await checkoutGitBranch(name.trim(), true);
+            state.branch = res.branch || name.trim();
+            await refreshGitBranches();
+            toast(`Đã tạo và chuyển sang ${state.branch}`);
+          } catch (err) {
+            toast(`Lỗi tạo nhánh: ${err.message}`);
+          }
+          return;
+        }
+        const pushBtn = e.target.closest('#git-push-btn');
+        if (pushBtn) {
+          if (!state.backendConnected) { toast('Cần kết nối backend để push'); return; }
+          pushBtn.disabled = true;
+          try {
+            const res = await pushGitChanges('origin', state.branch || null);
+            toast(`Đã push ${res.remote}/${res.branch}`);
+          } catch (err) {
+            toast(`Lỗi push: ${err.message}`);
+          } finally {
+            pushBtn.disabled = false;
+          }
+          return;
+        }
         const revBtn = e.target.closest('.diff-revert-btn');
         if (revBtn) {
           const fpath = revBtn.getAttribute('data-revert-file');
@@ -3771,18 +4073,23 @@ async function sendPromptStream({
             return;
           }
 
-          const [ws, settingsRes, filesRes, diffsRes, sessionsRes, workspacesRes] = await Promise.all([
+          const [ws, settingsRes, filesRes, diffsRes, sessionsRes, workspacesRes, branchesRes] = await Promise.all([
             fetchWorkspace(),
             fetchSettings(),
             fetchFiles('', 300),
             fetchDiffs(),
             fetchSessions(),
             fetchWorkspaces().catch(() => null),
+            fetchGitBranches().catch(() => null),
           ]);
 
           if (ws) {
             state.project = ws.project || state.project;
             state.branch = ws.branch || state.branch;
+          }
+          if (branchesRes && Array.isArray(branchesRes.branches)) {
+            state.gitBranches = branchesRes.branches;
+            if (branchesRes.current) state.branch = branchesRes.current;
           }
 
           const projSel = $('project-select');
@@ -3854,8 +4161,6 @@ async function sendPromptStream({
       applyLanguage(state.settings.language);
       renderAll();
       hydrateFromBackend();
-    })();
-  
-  
+
 
 })();
