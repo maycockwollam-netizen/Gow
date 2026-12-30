@@ -36,6 +36,8 @@ DEFAULT_SETTINGS_BUNDLE: dict[str, Any] = {
         "apiKey": "",
         "subagentsEnabled": True,
         "persistentMemory": True,
+        "repoMapEnabled": True,
+        "autoDiagnostics": True,
         "condenserEnabled": True,
         "condenserKind": "llm_summarizing",
         "condenserMaxSize": 240,

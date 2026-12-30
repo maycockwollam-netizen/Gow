@@ -339,6 +339,22 @@
         } else if (tab === 'agent') {
           const memCount = state.memorySummary ? Number(state.memorySummary.count || 0) : null;
           html = `
+            <div class="rounded-xl border border-line bg-panel p-3.5 space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <div class="font-medium text-ink">AST Repo-Map (Code Intelligence)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Tự động lập bản đồ cấu trúc class/hàm bằng AST và bơm vào system prompt để agent tìm đúng file nhanh hơn.</div>
+                </div>
+                <input type="checkbox" data-sfield="repoMapEnabled" ${d.repoMapEnabled !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+              </div>
+              <div class="flex items-center justify-between gap-2 border-t border-line pt-3">
+                <div>
+                  <div class="font-medium text-ink">Post-Edit Auto-Diagnostics</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Chạy kiểm tra cú pháp / ruff / node sau mỗi lần sửa file và tự động báo lỗi lại cho LLM sửa ngay.</div>
+                </div>
+                <input type="checkbox" data-sfield="autoDiagnostics" ${d.autoDiagnostics !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+              </div>
+            </div>
             <div class="rounded-xl border border-line bg-panel p-3.5 space-y-2.5">
               <div class="flex items-center justify-between gap-2">
                 <div>

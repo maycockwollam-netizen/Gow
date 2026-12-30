@@ -87,30 +87,44 @@
             </div><pre class="text-neutral-300">${esc(previewContent)}</pre>`;
         }
 
-        // Terminal (PTY WebSocket with ANSI colors, or Exec history fallback)
+        // Terminal (Real vendored xterm.js PTY WebSocket, or ANSI/Exec fallback)
         const ptyDot = $('pty-status-dot');
         const ptyLabel = $('pty-status-label');
         const ptyToggle = $('pty-mode-toggle');
+        const xtermEl = $('xterm-container');
+        const termOutEl = $('term-output');
+        const hasXterm = typeof window !== 'undefined' && typeof window.Terminal === 'function' && Boolean(xtermEl);
         if (ptyDot && ptyLabel && ptyToggle) {
           ptyDot.className = state.ptyMode
             ? (state.ptyConnected ? 'h-1.5 w-1.5 rounded-full bg-emerald-400' : 'h-1.5 w-1.5 rounded-full bg-amber-400 pulse-dot')
             : 'h-1.5 w-1.5 rounded-full bg-neutral-500';
-          ptyLabel.textContent = state.ptyMode ? (state.ptyConnected ? 'pty live' : 'pty connecting') : 'exec';
+          ptyLabel.textContent = state.ptyMode
+            ? (state.ptyConnected ? (hasXterm ? 'xterm pty' : 'pty live') : 'pty connecting')
+            : 'exec';
           ptyToggle.textContent = state.ptyMode ? 'Exec mode' : 'PTY WS';
         }
-        if (state.ptyMode) {
-          $('term-output').innerHTML = `<pre class="whitespace-pre-wrap break-all text-neutral-200">${ansiToHtml(state.ptyOutput || 'Đang mở shell PTY...\n')}</pre>`;
+        if (state.ptyMode && hasXterm) {
+          xtermEl.classList.remove('hidden');
+          termOutEl.classList.add('hidden');
+          ensureXtermMounted();
+          fitXterm();
         } else {
-          $('term-output').innerHTML = state.terminal
-            .map(
-              (t) => `<div class="space-y-0.5">
-                <div class="text-neutral-200"><span class="text-emerald-400">$</span> ${esc(t.cmd)}</div>
-                <pre class="text-inkMuted pl-3">${esc(t.out)}</pre>
-              </div>`
-            )
-            .join('');
+          if (xtermEl) xtermEl.classList.add('hidden');
+          termOutEl.classList.remove('hidden');
+          if (state.ptyMode) {
+            termOutEl.innerHTML = `<pre class="whitespace-pre-wrap break-all text-neutral-200">${ansiToHtml(state.ptyOutput || 'Đang mở shell PTY...\n')}</pre>`;
+          } else {
+            termOutEl.innerHTML = state.terminal
+              .map(
+                (t) => `<div class="space-y-0.5">
+                  <div class="text-neutral-200"><span class="text-emerald-400">$</span> ${esc(t.cmd)}</div>
+                  <pre class="text-inkMuted pl-3">${esc(t.out)}</pre>
+                </div>`
+              )
+              .join('');
+          }
+          termOutEl.scrollTop = termOutEl.scrollHeight;
         }
-        $('term-output').scrollTop = $('term-output').scrollHeight;
 
         // Events / Audit Log
         $('ev-tokens').textContent = s.tokens.toLocaleString();
@@ -168,6 +182,12 @@
         const target = $(`pane-${tab}`);
         target.classList.remove('hidden');
         if (['files', 'tasks', 'terminal', 'events'].includes(tab)) target.classList.add('flex');
+        if (tab === 'terminal' && state.ptyMode) {
+          requestAnimationFrame(() => {
+            fitXterm();
+            if (state.ptyTerm) state.ptyTerm.focus();
+          });
+        }
       }
 
       function emit(s, type, payload) {
@@ -226,6 +246,72 @@
         return open ? `${out}</span>` : out;
       }
 
+      function sendPtyResize(cols, rows) {
+        if (state.ptySocket && state.ptySocket.readyState === WebSocket.OPEN && cols > 0 && rows > 0) {
+          state.ptySocket.send(JSON.stringify({ type: 'resize', cols, rows }));
+        }
+      }
+
+      function fitXterm() {
+        if (!state.ptyTerm || !state.ptyFitAddon) return;
+        const el = $('xterm-container');
+        if (!el || el.classList.contains('hidden') || el.offsetWidth === 0 || el.offsetHeight === 0) return;
+        try {
+          state.ptyFitAddon.fit();
+          sendPtyResize(state.ptyTerm.cols, state.ptyTerm.rows);
+        } catch (_) {}
+      }
+
+      function ensureXtermMounted() {
+        const container = $('xterm-container');
+        if (!container || typeof window === 'undefined' || typeof window.Terminal !== 'function') return null;
+        if (state.ptyTerm) return state.ptyTerm;
+        const term = new window.Terminal({
+          cursorBlink: true,
+          fontSize: 12,
+          lineHeight: 1.25,
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+          scrollback: 3000,
+          theme: {
+            background: '#0a0a0a',
+            foreground: '#e5e5e5',
+            cursor: '#f4f4f5',
+            selectionBackground: 'rgba(255, 255, 255, 0.22)',
+            black: '#171717',
+            red: '#f87171',
+            green: '#34d399',
+            yellow: '#fbbf24',
+            blue: '#60a5fa',
+            magenta: '#e879f9',
+            cyan: '#22d3ee',
+            white: '#e5e5e5',
+          },
+        });
+        const FitCtor = window.FitAddon && (window.FitAddon.FitAddon || window.FitAddon);
+        let fitAddon = null;
+        if (typeof FitCtor === 'function') {
+          fitAddon = new FitCtor();
+          term.loadAddon(fitAddon);
+        }
+        container.innerHTML = '';
+        term.open(container);
+        term.onData((data) => {
+          sendPtyInput(data);
+        });
+        term.onResize((sz) => {
+          sendPtyResize(sz.cols, sz.rows);
+        });
+        if (typeof ResizeObserver === 'function') {
+          const obs = new ResizeObserver(() => fitXterm());
+          obs.observe(container);
+          state.ptyResizeObs = obs;
+        }
+        state.ptyTerm = term;
+        state.ptyFitAddon = fitAddon;
+        requestAnimationFrame(() => fitXterm());
+        return term;
+      }
+
       function disconnectPtyTerminal() {
         if (state.ptySocket) {
           try { state.ptySocket.close(); } catch (_) {}
@@ -253,35 +339,57 @@
         state.ptyConnected = false;
         state.ptyOutput = '';
         renderWorkspacePanel();
+        const term = ensureXtermMounted();
+        if (term) {
+          term.reset();
+          term.writeln('\x1b[90mConnecting to Gow PTY WebSocket...\x1b[0m');
+        }
         try {
           const ws = new WebSocket(buildTerminalWsUrl());
           state.ptySocket = ws;
           ws.onopen = () => {
             state.ptyConnected = true;
             renderWorkspacePanel();
+            fitXterm();
+            if (state.ptyTerm) state.ptyTerm.focus();
           };
           ws.onmessage = (ev) => {
             try {
               const msg = JSON.parse(ev.data);
               if (msg.type === 'output' && typeof msg.data === 'string') {
-                state.ptyOutput = (state.ptyOutput + msg.data).slice(-40000);
-                renderWorkspacePanel();
+                if (state.ptyTerm) {
+                  state.ptyTerm.write(msg.data);
+                } else {
+                  state.ptyOutput = (state.ptyOutput + msg.data).slice(-40000);
+                  renderWorkspacePanel();
+                }
               } else if (msg.type === 'ready') {
                 state.ptyConnected = true;
-                state.ptyOutput += `[PTY ready: ${msg.cwd}]\n`;
+                if (state.ptyTerm) {
+                  state.ptyTerm.writeln(`\x1b[32m[PTY ready: ${msg.cwd}]\x1b[0m`);
+                  fitXterm();
+                } else {
+                  state.ptyOutput += `[PTY ready: ${msg.cwd}]\n`;
+                }
                 renderWorkspacePanel();
               } else if (msg.type === 'exit') {
-                state.ptyOutput += `\n[process exited ${msg.code}]\n`;
+                if (state.ptyTerm) state.ptyTerm.writeln(`\r\n\x1b[33m[process exited ${msg.code}]\x1b[0m`);
+                else state.ptyOutput += `\n[process exited ${msg.code}]\n`;
                 state.ptyConnected = false;
                 renderWorkspacePanel();
               } else if (msg.type === 'error') {
-                state.ptyOutput += `\n[PTY error: ${msg.error}]\n`;
+                if (state.ptyTerm) state.ptyTerm.writeln(`\r\n\x1b[31m[PTY error: ${msg.error}]\x1b[0m`);
+                else state.ptyOutput += `\n[PTY error: ${msg.error}]\n`;
                 state.ptyConnected = false;
                 renderWorkspacePanel();
               }
             } catch (_) {
-              state.ptyOutput = (state.ptyOutput + String(ev.data || '')).slice(-40000);
-              renderWorkspacePanel();
+              const txt = String(ev.data || '');
+              if (state.ptyTerm) state.ptyTerm.write(txt);
+              else {
+                state.ptyOutput = (state.ptyOutput + txt).slice(-40000);
+                renderWorkspacePanel();
+              }
             }
           };
           ws.onerror = () => {

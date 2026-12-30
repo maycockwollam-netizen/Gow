@@ -38,6 +38,15 @@ from kinetic_sdk.security import (
     PermissionPolicy,
     redact_secrets,
 )
+from kinetic_sdk.server.checkpoints import (
+    capture_workspace_tree,
+    restore_workspace_tree,
+)
+from kinetic_sdk.server.code_intel import (
+    build_repo_map,
+    format_diagnostics_for_agent,
+    run_file_diagnostics,
+)
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
@@ -715,7 +724,95 @@ class SessionManager:
                 del self._sessions[session_id]
         if existed:
             self._session_store.delete(session_id)
+            self._session_store.delete_session_checkpoints(session_id)
         return existed
+
+    # --- time-travel checkpoints (rewind / fork) -----------------------
+
+    def list_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
+        """Return pre-turn checkpoints recorded for *session_id*."""
+        return self._session_store.list_checkpoints(session_id)
+
+    def rewind_session(
+        self,
+        session_id: str,
+        checkpoint_id: str,
+        *,
+        restore_files: bool = True,
+        mode: str = "rewind",
+    ) -> dict[str, Any]:
+        """Rewind a session in-place or fork a new session from *checkpoint_id*."""
+        if session_id in self._active_runs:
+            raise ValueError("Cannot rewind while an agent run is active")
+        orig = self.get_session(session_id)
+        if orig is None:
+            raise KeyError(f"Session not found: {session_id}")
+        cp = self._session_store.get_checkpoint(session_id, checkpoint_id)
+        if cp is None:
+            raise KeyError(f"Checkpoint not found: {checkpoint_id}")
+
+        conv_raw = cp.get("conversation") or {}
+        restored_conv = ConversationState(
+            system_prompt=str(conv_raw.get("system_prompt") or "")
+            if isinstance(conv_raw, dict)
+            else ""
+        )
+        if isinstance(conv_raw, dict) and isinstance(conv_raw.get("messages"), list):
+            restored_conv.messages = copy.deepcopy(
+                [m for m in conv_raw["messages"] if isinstance(m, dict)]
+            )
+        restored_items = copy.deepcopy(cp["items"])
+        active_root = (
+            Path(orig.worktree_path)
+            if orig.worktree_path and Path(orig.worktree_path).is_dir()
+            else self.config.workspace_root
+        )
+        cp_fallback = self._state_dir / "checkpoints"
+        restore_info: dict[str, Any] | None = None
+        if restore_files and cp.get("treeSha"):
+            restore_info = restore_workspace_tree(
+                active_root,
+                str(cp["treeSha"]),
+                str(cp.get("snapshotKind") or "git_tree"),
+                cp_fallback,
+            )
+
+        if mode == "fork":
+            new_rec = SessionRecord(
+                id=_uid("s"),
+                title=f"{orig.title} (fork)",
+                updated_at=_now_iso(),
+                max_iterations=orig.max_iterations,
+                items=restored_items,
+                plan=copy.deepcopy(orig.plan),
+                diffs=get_git_diffs(active_root),
+                conversation=restored_conv,
+            )
+            with self._lock:
+                self._sessions[new_rec.id] = new_rec
+            self._persist_session(new_rec)
+            return {
+                "mode": "fork",
+                "checkpointId": checkpoint_id,
+                "session": new_rec.to_dict(),
+                "restoredFiles": bool(restore_info),
+                "filesRestored": restore_info,
+            }
+
+        orig.items = restored_items
+        orig.conversation = restored_conv
+        orig.diffs = get_git_diffs(active_root)
+        orig.gate_status = "IDLE"
+        orig.updated_at = _now_iso()
+        self._session_store.delete_checkpoints_after(session_id, int(cp["turnIndex"]))
+        self._persist_session(orig)
+        return {
+            "mode": "rewind",
+            "checkpointId": checkpoint_id,
+            "session": orig.to_dict(),
+            "restoredFiles": bool(restore_info),
+            "filesRestored": restore_info,
+        }
 
     # --- audit log -----------------------------------------------------
 
@@ -1278,6 +1375,7 @@ class SessionManager:
         files: list[str],
         *,
         workspace_root: Path | None = None,
+        include_repo_map: bool = True,
     ) -> str:
         ws_root = workspace_root or self.config.workspace_root
         base = (
@@ -1301,6 +1399,14 @@ class SessionManager:
                 except OSError:
                     pass
                 break
+        if include_repo_map:
+            try:
+                repo_map = build_repo_map(ws_root, max_chars=2400)
+                map_text = str(repo_map.get("text") or "").strip()
+                if map_text:
+                    base += f"\n\n# Repository Map (AST)\n{map_text}"
+            except Exception:  # noqa: BLE001 - best effort context
+                pass
         return base
 
     def _build_prompt_with_attachments(
@@ -1375,12 +1481,19 @@ class SessionManager:
         effective_policy = policy if policy in ("ask", "auto") else raw_bundle.get("policy", "ask")
         effective_mode = mode if mode in ("build", "plan", "review") else "build"
 
+        pre_items = copy.deepcopy(rec.items)
+        pre_conv = {
+            "system_prompt": rec.conversation.system_prompt,
+            "messages": copy.deepcopy(rec.conversation.messages),
+        }
+        turn_index = sum(1 for it in rec.items if it.get("kind") == "user")
+
         if not rec.items:
             rec.title = prompt[:36] + ("…" if len(prompt) > 36 else "")
         rec.updated_at = _now_iso()
         rec.max_iterations = int(settings.get("maxIterations") or 20)
 
-        user_item = {
+        user_item: dict[str, Any] = {
             "id": _uid("u"),
             "kind": "user",
             "mode": effective_mode,
@@ -1425,6 +1538,32 @@ class SessionManager:
                     "note": rt_ctx.note,
                 },
             )
+
+        cp_id = _uid("cp")
+        try:
+            tree_sha, snap_kind = await asyncio.to_thread(
+                capture_workspace_tree,
+                active_ws_root,
+                self._state_dir / "checkpoints",
+                cp_id,
+            )
+            self._session_store.save_checkpoint(
+                {
+                    "id": cp_id,
+                    "sessionId": session_id,
+                    "turnIndex": turn_index,
+                    "promptPreview": prompt[:120],
+                    "createdAt": _now_iso(),
+                    "treeSha": tree_sha,
+                    "snapshotKind": snap_kind,
+                    "workspacePath": str(active_ws_root),
+                    "items": pre_items,
+                    "conversation": pre_conv,
+                }
+            )
+            user_item["checkpointId"] = cp_id
+        except Exception as exc:  # noqa: BLE001 - checkpoint is best-effort
+            logger.warning("Failed to capture pre-turn checkpoint for %s: %s", session_id, exc)
 
         memory_provider = self._get_memory_provider()
         mcp_entries = raw_bundle.get("mcpServers", [])
@@ -1569,7 +1708,10 @@ class SessionManager:
                 pass
 
         rec.conversation.system_prompt = self._build_system_prompt(
-            effective_mode, attached, workspace_root=active_ws_root
+            effective_mode,
+            attached,
+            workspace_root=active_ws_root,
+            include_repo_map=bool(settings.get("repoMapEnabled", True)),
         )
 
         skill_registry = self._load_skill_registry(active_ws_root)
@@ -1678,6 +1820,7 @@ class SessionManager:
                 item["ms"] = ms
                 item["output"] = output_text
                 diff_payload: dict[str, Any] | None = None
+                diagnostics_list: list[dict[str, Any]] = []
                 if not is_err and tname in ("file_editor", "apply_patch", "write_file"):
                     tinput = item.get("input") or {}
                     target_path = str(
@@ -1692,6 +1835,29 @@ class SessionManager:
                             item["diff"] = diff_payload["lines"]
                             item["add"] = diff_payload["add"]
                             item["del"] = diff_payload["del"]
+                        if bool(settings.get("autoDiagnostics", True)):
+                            try:
+                                diagnostics_list = run_file_diagnostics(
+                                    active_ws_root, target_path
+                                )
+                            except Exception:  # noqa: BLE001 - diagnostics best-effort
+                                diagnostics_list = []
+                            if diagnostics_list:
+                                item["diagnostics"] = diagnostics_list
+                                diag_msg = format_diagnostics_for_agent(
+                                    target_path, diagnostics_list
+                                )
+                                if diag_msg and res is not None:
+                                    base_out = (
+                                        res.output
+                                        if isinstance(res.output, str)
+                                        else str(res.output or "")
+                                    )
+                                    res.output = (
+                                        f"{base_out}\n\n{diag_msg}".strip()
+                                        if base_out
+                                        else diag_msg
+                                    )
                 ev_payload: dict[str, Any] = {
                     "id": item["id"],
                     "tool": tname,
@@ -1704,6 +1870,8 @@ class SessionManager:
                     ev_payload["diff"] = diff_payload["lines"]
                     ev_payload["add"] = diff_payload["add"]
                     ev_payload["del"] = diff_payload["del"]
+                if diagnostics_list:
+                    ev_payload["diagnostics"] = diagnostics_list
                 push("tool.finished", ev_payload)
             if tname in ("delegate", "delegate_batch") and running_subagents:
                 summary_line = output_text.splitlines()[0][:140] if output_text.strip() else ""

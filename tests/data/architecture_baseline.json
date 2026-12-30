@@ -1118,7 +1118,11 @@
       "SettingsStore",
       "SqliteSessionStore",
       "WebServerPermissionPolicy",
+      "build_repo_map",
+      "capture_workspace_tree",
       "create_app",
+      "restore_workspace_tree",
+      "run_file_diagnostics",
       "run_server"
     ],
     "skills": [

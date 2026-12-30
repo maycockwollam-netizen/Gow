@@ -47,6 +47,9 @@ import {
   checkoutGitBranch,
   pushGitChanges,
   buildTerminalWsUrl,
+  fetchRepoMap,
+  fetchCheckpoints,
+  rewindSession,
   sendPromptStream,
 } from './services/api.js';
 
@@ -238,9 +241,21 @@ import {
                 if (p.runtimeMode) s.runtimeMode = p.runtimeMode;
                 if (Object.prototype.hasOwnProperty.call(p, 'worktreeBranch')) s.worktreeBranch = p.worktreeBranch || null;
                 if (p.userItem && p.userItem.id) userItem.id = p.userItem.id;
+                if (p.userItem && p.userItem.checkpointId) userItem.checkpointId = p.userItem.checkpointId;
               } else if (evType === 'agent.turn_started') {
                 if (typeof p.iteration === 'number') s.iterations = p.iteration;
                 if (typeof p.maxIterations === 'number') s.maxIterations = p.maxIterations;
+              } else if (evType === 'agent.reasoning_trace') {
+                const thId = p.id || uid('th');
+                if (!s.items.some((x) => x.id === thId)) {
+                  s.items.push({
+                    id: thId,
+                    kind: 'thought',
+                    duration: p.duration || 'thinking',
+                    text: p.text || '',
+                    open: false,
+                  });
+                }
               } else if (evType === 'tool.started') {
                 const tid = p.id || uid('t');
                 if (!s.items.some((x) => x.id === tid)) {
@@ -262,6 +277,37 @@ import {
                   target.status = p.status || (p.isError ? 'denied' : 'done');
                   target.ms = p.ms || 1;
                   target.output = p.output || '';
+                  if (Array.isArray(p.diff)) target.diff = p.diff;
+                  if (typeof p.add === 'number') target.add = p.add;
+                  if (typeof p.del === 'number') target.del = p.del;
+                  if (Array.isArray(p.diagnostics) && p.diagnostics.length) {
+                    target.diagnostics = p.diagnostics;
+                    if (p.diagnostics.some((d) => String(d.severity || '').toLowerCase() === 'error')) {
+                      target.open = true;
+                    }
+                  }
+                }
+              } else if (evType === 'gate.started') {
+                s.gateStatus = 'RUNNING';
+                if (p.item && !s.items.some((x) => x.id === p.item.id)) {
+                  s.items.push(p.item);
+                }
+              } else if (evType === 'gate.command_started') {
+                const tg = s.items.find((x) => x.id === p.id);
+                if (tg && Array.isArray(tg.commands) && tg.commands[p.index]) {
+                  tg.commands[p.index].status = 'running';
+                }
+              } else if (evType === 'gate.command_finished') {
+                const tg = s.items.find((x) => x.id === p.id);
+                if (tg && Array.isArray(tg.commands) && tg.commands[p.index]) {
+                  tg.commands[p.index].status = p.status;
+                  tg.commands[p.index].exit = p.exit;
+                  tg.commands[p.index].tail = p.tail || '';
+                }
+                if (p.gateStatus) s.gateStatus = p.gateStatus;
+                if (p.done && tg) {
+                  tg.status = p.gateStatus === 'PASS' ? 'pass' : 'fail';
+                  tg.open = p.gateStatus !== 'PASS';
                 }
               } else if (evType === 'permission.requested') {
                 const apId = p.approvalId || uid('ap');
@@ -747,6 +793,42 @@ import {
           }
           return;
         }
+        const rw = e.target.closest('.rewind-cp-btn');
+        if (rw) {
+          const cpId = rw.getAttribute('data-rewind-cp');
+          if (!cpId || state.running || !state.backendConnected) return;
+          const active = cur();
+          rewindSession(active.id, cpId, { restoreFiles: true, mode: 'rewind' })
+            .then((res) => {
+              if (res && res.session) {
+                mergeServerSession(active, res.session);
+                state.fileCache = {};
+                renderAll();
+                refreshDiffsFromBackend();
+                toast('Đã quay lại checkpoint (chat + files)');
+              }
+            })
+            .catch((err) => toast(`Lỗi rewind: ${err.message}`));
+          return;
+        }
+        const fk = e.target.closest('.fork-cp-btn');
+        if (fk) {
+          const cpId = fk.getAttribute('data-fork-cp');
+          if (!cpId || state.running || !state.backendConnected) return;
+          const active = cur();
+          rewindSession(active.id, cpId, { restoreFiles: false, mode: 'fork' })
+            .then((res) => {
+              if (res && res.session) {
+                state.sessions.unshift(res.session);
+                state.activeSessionId = res.session.id;
+                renderAll();
+                refreshDiffsFromBackend();
+                toast('Đã tạo nhánh hội thoại (fork) từ checkpoint');
+              }
+            })
+            .catch((err) => toast(`Lỗi fork: ${err.message}`));
+          return;
+        }
         const cp = e.target.closest('.copy-code-btn');
         if (cp) copyText(decodeURIComponent(cp.getAttribute('data-copy-code')), 'Đã copy code');
       });
@@ -771,8 +853,12 @@ import {
       }
       if ($('term-clear-btn')) {
         $('term-clear-btn').addEventListener('click', () => {
-          if (state.ptyMode) state.ptyOutput = '';
-          else state.terminal = [];
+          if (state.ptyMode) {
+            state.ptyOutput = '';
+            if (state.ptyTerm) state.ptyTerm.clear();
+          } else {
+            state.terminal = [];
+          }
           renderWorkspacePanel();
         });
       }
@@ -786,7 +872,7 @@ import {
         const cmd = e.target.value;
         e.target.value = '';
         if (state.ptyMode && state.ptyConnected) {
-          sendPtyInput(`${cmd}\n`);
+          sendPtyInput(`${cmd}\r`);
           return;
         }
         const trimmed = cmd.trim();

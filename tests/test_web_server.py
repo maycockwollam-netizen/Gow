@@ -1577,4 +1577,317 @@ def test_web_ui_bundle_and_packaged_static_in_sync(tmp_path: Path) -> None:
     resolved = _default_static_dir(tmp_path)
     assert resolved is not None and (resolved / "index.html").is_file()
     assert (root / "kinetic_sdk" / "server" / "static" / "src" / "bundle.js").is_file()
+    for vendor_asset in ("xterm.min.js", "xterm.css", "xterm-addon-fit.min.js"):
+        assert (root / "kinetic_sdk" / "server" / "static" / "vendor" / vendor_asset).is_file()
+
+
+def test_repo_map_and_auto_diagnostics_feedback(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.llm import LLMResponse, ToolCall
+    from kinetic_sdk.server import build_repo_map, create_app, run_file_diagnostics
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "core.py").write_text(
+        "class Engine:\n    def run(self, x: int) -> int:\n        return x + 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "app.py").write_text(
+        "from core import Engine\n\ndef main() -> int:\n    return Engine().run(1)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "util.js").write_text(
+        "export function helper(a) { return a * 2; }\n",
+        encoding="utf-8",
+    )
+
+    rmap = build_repo_map(tmp_path, max_chars=2500)
+    assert rmap["filesIndexed"] >= 3
+    assert "core.py" in rmap["text"]
+    assert "class Engine" in rmap["text"]
+    assert "[run]" in rmap["text"]
+    assert "def main" in rmap["text"]
+    assert "function helper" in rmap["text"]
+
+    # Direct diagnostics on syntax error
+    (tmp_path / "broken.py").write_text("def oops(:\n    pass\n", encoding="utf-8")
+    direct_diags = run_file_diagnostics(tmp_path, "broken.py")
+    assert any(d["severity"] == "error" for d in direct_diags)
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        return MockLLMClient(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="c_bad_py",
+                            name="file_editor",
+                            arguments={
+                                "action": "create",
+                                "path": "bad_edit.py",
+                                "file_text": "def broken_fn(:\n    return 1\n",
+                            },
+                        )
+                    ],
+                ),
+                text_response("Saw diagnostics and stopped."),
+            ]
+        )
+
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    app = create_app(cfg, llm_factory=factory)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(
+            app, "GET", "/api/workspace/map", query={"max_chars": "2000"}
+        )
+        assert st == 200
+        map_data = json.loads(body)
+        assert "class Engine" in map_data["text"]
+
+        st, _, body = await _asgi_request(app, "POST", "/api/sessions", json_body={"title": "D6 diag"})
+        assert st == 201
+        sid = json.loads(body)["id"]
+
+        st, _, sse_body = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/events",
+            json_body={"prompt": "write bad_edit.py", "mode": "build", "policy": "auto"},
+        )
+        assert st == 200
+        frames = _parse_sse_frames(sse_body)
+        finished = [
+            f for f in frames if f["type"] == "tool.finished" and f["payload"].get("tool") == "file_editor"
+        ]
+        assert finished
+        diags = finished[0]["payload"].get("diagnostics") or []
+        assert any(d.get("severity") == "error" for d in diags)
+
+        rec = app.state.session_manager.get_session(sid)
+        assert rec is not None
+        assert "# Repository Map (AST)" in (rec.conversation.system_prompt or "")
+        # Verify auto-diagnostics were injected into tool_result for LLM self-correction
+        conv_json = json.dumps(rec.conversation.messages)
+        assert "[Auto-Diagnostics for bad_edit.py]" in conv_json
+
+    asyncio.run(exercise())
+
+
+def test_time_travel_checkpoints_rewind_and_fork(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.llm import LLMResponse, ToolCall
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "base.py").write_text("VALUE = 0\n", encoding="utf-8")
+    subprocess.run(["git", "add", "base.py"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "commit", "-m", "add base", "-q"], cwd=str(tmp_path), check=True)
+
+    turn_counter = {"n": 0}
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        turn_counter["n"] += 1
+        if turn_counter["n"] == 1:
+            return MockLLMClient(
+                [
+                    LLMResponse(
+                        content="",
+                        tool_calls=[
+                            ToolCall(
+                                id="t1_a",
+                                name="file_editor",
+                                arguments={
+                                    "action": "str_replace",
+                                    "path": "base.py",
+                                    "old_str": "VALUE = 0",
+                                    "new_str": "VALUE = 1",
+                                },
+                            ),
+                            ToolCall(
+                                id="t1_b",
+                                name="file_editor",
+                                arguments={
+                                    "action": "create",
+                                    "path": "turn1.txt",
+                                    "file_text": "from turn 1\n",
+                                },
+                            ),
+                        ],
+                    ),
+                    text_response("Turn 1 done"),
+                ]
+            )
+        return MockLLMClient(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="t2_a",
+                            name="file_editor",
+                            arguments={
+                                "action": "str_replace",
+                                "path": "base.py",
+                                "old_str": "VALUE = 1",
+                                "new_str": "VALUE = 2",
+                            },
+                        ),
+                        ToolCall(
+                            id="t2_b",
+                            name="file_editor",
+                            arguments={
+                                "action": "create",
+                                "path": "turn2.txt",
+                                "file_text": "from turn 2\n",
+                            },
+                        ),
+                    ],
+                ),
+                text_response("Turn 2 done"),
+            ]
+        )
+
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    app = create_app(cfg, llm_factory=factory)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(app, "POST", "/api/sessions", json_body={"title": "TT"})
+        assert st == 201
+        sid = json.loads(body)["id"]
+
+        for prompt in ("do turn 1", "do turn 2"):
+            st, _, _ = await _asgi_request(
+                app,
+                "POST",
+                f"/api/sessions/{sid}/events",
+                json_body={"prompt": prompt, "mode": "build", "policy": "auto"},
+            )
+            assert st == 200
+
+        assert (tmp_path / "base.py").read_text(encoding="utf-8").strip() == "VALUE = 2"
+        assert (tmp_path / "turn1.txt").is_file()
+        assert (tmp_path / "turn2.txt").is_file()
+
+        st, _, body = await _asgi_request(app, "GET", f"/api/sessions/{sid}/checkpoints")
+        assert st == 200
+        cps = json.loads(body)["checkpoints"]
+        assert len(cps) == 2
+        # Checkpoints are returned newest-first (turnIndex DESC)
+        by_turn = {cp["turnIndex"]: cp["id"] for cp in cps}
+        cp0, cp1 = by_turn[0], by_turn[1]
+        assert cps[0]["snapshotKind"] == "git_tree"
+
+        # Fork from cp1 (keeps original session & files intact)
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/rewind",
+            json_body={"checkpointId": cp1, "restoreFiles": False, "mode": "fork"},
+        )
+        assert st == 200, body.decode("utf-8", errors="replace")
+        fork_res = json.loads(body)
+        assert fork_res["mode"] == "fork"
+        fork_sess = fork_res["session"]
+        assert fork_sess["id"] != sid
+        assert any(it.get("kind") == "user" and it.get("text") == "do turn 1" for it in fork_sess["items"])
+        assert not any(it.get("text") == "do turn 2" for it in fork_sess["items"])
+        assert (tmp_path / "turn2.txt").is_file()
+
+        # Rewind original session to cp1 with file restore
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/rewind",
+            json_body={"checkpointId": cp1, "restoreFiles": True, "mode": "rewind"},
+        )
+        assert st == 200, body.decode("utf-8", errors="replace")
+        rw1 = json.loads(body)
+        assert rw1["restoredFiles"] is True
+        assert (tmp_path / "base.py").read_text(encoding="utf-8").strip() == "VALUE = 1"
+        assert (tmp_path / "turn1.txt").is_file()
+        assert not (tmp_path / "turn2.txt").exists()
+        assert (tmp_path / ".gow" / "sessions.db").is_file()
+
+        # Rewind back to cp0 (before Turn 1)
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/rewind",
+            json_body={"checkpointId": cp0, "restoreFiles": True, "mode": "rewind"},
+        )
+        assert st == 200, body.decode("utf-8", errors="replace")
+        assert (tmp_path / "base.py").read_text(encoding="utf-8").strip() == "VALUE = 0"
+        assert not (tmp_path / "turn1.txt").exists()
+        assert json.loads(body)["session"]["items"] == []
+
+    asyncio.run(exercise())
+
+
+def test_gow_cli_local_and_daemon_modes(tmp_path: Path) -> None:
+    import io
+
+    from kinetic_sdk.server.gow_cli import parse_args, parse_sse_line, run_cli
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "sample.py").write_text("def alpha() -> int:\n    return 7\n", encoding="utf-8")
+
+    ns = parse_args(["-w", str(tmp_path), "-m", "review", "-y", "check", "code"])
+    assert ns.mode == "review" and ns.yes is True and ns.args == ["check", "code"]
+
+    assert parse_sse_line('data: {"type":"agent.done","payload":{"tokens":5}}') == {
+        "type": "agent.done",
+        "payload": {"tokens": 5},
+    }
+    assert parse_sse_line(": keepalive") is None
+
+    # 1. `gow map --json`
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(["-w", str(tmp_path), "map", "--json"], stdin=io.StringIO(""), stdout=out, stderr=err)
+    assert rc == 0, err.getvalue()
+    assert "def alpha" in json.loads(out.getvalue())["text"]
+
+    # 2. One-shot prompt with piped stdin persists into shared .gow/sessions.db
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        return MockLLMClient([text_response("CLI reply OK")])
+
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        ["-w", str(tmp_path), "-y", "review this"],
+        stdin=io.StringIO("diff --git a/sample.py b/sample.py\n+x = 1\n"),
+        stdout=out,
+        stderr=err,
+        llm_factory=factory,
+    )
+    assert rc == 0, err.getvalue()
+    assert "CLI reply OK" in out.getvalue()
+
+    # 3. `gow sessions --json` and `gow checkpoints --json` read the shared SQLite DB
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        ["-w", str(tmp_path), "sessions", "--json"],
+        stdin=io.StringIO(""),
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 0, err.getvalue()
+    sess_list = json.loads(out.getvalue())["sessions"]
+    assert len(sess_list) >= 1
+    assert any(s.get("id") for s in sess_list)
+
+    out = io.StringIO()
+    err = io.StringIO()
+    rc = run_cli(
+        ["-w", str(tmp_path), "checkpoints", "--json"],
+        stdin=io.StringIO(""),
+        stdout=out,
+        stderr=err,
+    )
+    assert rc == 0, err.getvalue()
+    cps = json.loads(out.getvalue())["checkpoints"]
+    assert len(cps) == 1
+
 

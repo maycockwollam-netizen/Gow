@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from kinetic_sdk import __version__
+from kinetic_sdk.server.code_intel import build_repo_map
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
@@ -133,6 +134,12 @@ class IntegrationTestRequest(BaseModel):
 
 class WorkspaceSwitchRequest(BaseModel):
     path: str = Field(..., min_length=1)
+
+
+class RewindRequest(BaseModel):
+    checkpointId: str = Field(..., min_length=1)
+    restoreFiles: bool = True
+    mode: str = Field("rewind", pattern="^(rewind|fork)$")
 
 
 def _extract_request_token(request: Request) -> str:
@@ -246,6 +253,14 @@ def create_app(
     @app.get("/api/workspace", dependencies=auth_dep)
     async def workspace_info() -> dict[str, Any]:
         return await asyncio.to_thread(get_workspace_info, sessions.config.workspace_root)
+
+    @app.get("/api/workspace/map", dependencies=auth_dep)
+    async def workspace_map(
+        max_chars: int = Query(default=3500, ge=500, le=20000),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            build_repo_map, sessions.config.workspace_root, max_chars=max_chars
+        )
 
     @app.get("/api/files", dependencies=auth_dep)
     async def files_list(
@@ -623,6 +638,28 @@ def create_app(
         if updated is None:
             raise HTTPException(status_code=404, detail="Session not found")
         return updated
+
+    @app.get("/api/sessions/{session_id}/checkpoints", dependencies=auth_dep)
+    async def list_session_checkpoints(session_id: str) -> dict[str, Any]:
+        if sessions.get_session(session_id) is None:
+            raise HTTPException(status_code=404, detail="Session not found")
+        cps = await asyncio.to_thread(sessions.list_checkpoints, session_id)
+        return {"sessionId": session_id, "checkpoints": cps}
+
+    @app.post("/api/sessions/{session_id}/rewind", dependencies=auth_dep)
+    async def rewind_session_route(session_id: str, req: RewindRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                sessions.rewind_session,
+                session_id,
+                req.checkpointId,
+                restore_files=req.restoreFiles,
+                mode=req.mode,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/sessions/{session_id}/worktree/merge", dependencies=auth_dep)
     async def merge_worktree(session_id: str, req: WorktreeMergeRequest) -> dict[str, Any]:

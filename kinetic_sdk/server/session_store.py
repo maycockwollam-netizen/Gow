@@ -42,6 +42,25 @@ class SqliteSessionStore:
                     "CREATE INDEX IF NOT EXISTS idx_sessions_updated "
                     "ON sessions(updated_at DESC)"
                 )
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS checkpoints (
+                        id TEXT PRIMARY KEY,
+                        session_id TEXT NOT NULL,
+                        turn_index INTEGER NOT NULL,
+                        prompt_preview TEXT NOT NULL,
+                        tree_sha TEXT NOT NULL,
+                        snapshot_kind TEXT NOT NULL,
+                        items_json TEXT NOT NULL,
+                        conversation_json TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_checkpoints_session "
+                    "ON checkpoints(session_id, turn_index DESC)"
+                )
                 conn.commit()
             finally:
                 conn.close()
@@ -157,6 +176,133 @@ class SqliteSessionStore:
         except OSError:
             pass
         return len(valid)
+
+    # --- time-travel checkpoints ---------------------------------------
+
+    def save_checkpoint(self, cp: dict[str, Any]) -> None:
+        """Persist one pre-turn checkpoint (chat state + workspace tree ref)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    """
+                    INSERT INTO checkpoints (
+                        id, session_id, turn_index, prompt_preview,
+                        tree_sha, snapshot_kind, items_json, conversation_json, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(id) DO UPDATE SET
+                        tree_sha = excluded.tree_sha,
+                        snapshot_kind = excluded.snapshot_kind,
+                        items_json = excluded.items_json,
+                        conversation_json = excluded.conversation_json
+                    """,
+                    (
+                        str(cp["id"]),
+                        str(cp["sessionId"]),
+                        int(cp.get("turnIndex") or 0),
+                        str(cp.get("promptPreview") or ""),
+                        str(cp.get("treeSha") or ""),
+                        str(cp.get("snapshotKind") or "git_tree"),
+                        json.dumps(cp.get("items") or [], ensure_ascii=False),
+                        json.dumps(cp.get("conversation") or {}, ensure_ascii=False),
+                        str(cp.get("createdAt") or ""),
+                    ),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def list_checkpoints(self, session_id: str) -> list[dict[str, Any]]:
+        """Return lightweight checkpoint metadata for *session_id* (newest first)."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, session_id, turn_index, prompt_preview,
+                           tree_sha, snapshot_kind, created_at
+                    FROM checkpoints
+                    WHERE session_id = ?
+                    ORDER BY turn_index DESC, created_at DESC
+                    """,
+                    (session_id,),
+                ).fetchall()
+            finally:
+                conn.close()
+        return [
+            {
+                "id": str(r[0]),
+                "sessionId": str(r[1]),
+                "turnIndex": int(r[2]),
+                "promptPreview": str(r[3]),
+                "treeSha": str(r[4]),
+                "snapshotKind": str(r[5]),
+                "createdAt": str(r[6]),
+            }
+            for r in rows
+        ]
+
+    def get_checkpoint(self, session_id: str, checkpoint_id: str) -> dict[str, Any] | None:
+        """Load one full checkpoint including serialized items & conversation."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    """
+                    SELECT id, session_id, turn_index, prompt_preview,
+                           tree_sha, snapshot_kind, items_json, conversation_json, created_at
+                    FROM checkpoints
+                    WHERE session_id = ? AND id = ?
+                    """,
+                    (session_id, checkpoint_id),
+                ).fetchone()
+            finally:
+                conn.close()
+        if row is None:
+            return None
+        try:
+            items = json.loads(row[6])
+        except (TypeError, json.JSONDecodeError):
+            items = []
+        try:
+            conv = json.loads(row[7])
+        except (TypeError, json.JSONDecodeError):
+            conv = {}
+        return {
+            "id": str(row[0]),
+            "sessionId": str(row[1]),
+            "turnIndex": int(row[2]),
+            "promptPreview": str(row[3]),
+            "treeSha": str(row[4]),
+            "snapshotKind": str(row[5]),
+            "items": items if isinstance(items, list) else [],
+            "conversation": conv if isinstance(conv, dict) else {},
+            "createdAt": str(row[8]),
+        }
+
+    def delete_checkpoints_after(self, session_id: str, turn_index: int) -> None:
+        """Remove checkpoints created after *turn_index* during an in-place rewind."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute(
+                    "DELETE FROM checkpoints WHERE session_id = ? AND turn_index >= ?",
+                    (session_id, int(turn_index)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def delete_session_checkpoints(self, session_id: str) -> None:
+        """Remove all checkpoints belonging to *session_id*."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.execute("DELETE FROM checkpoints WHERE session_id = ?", (session_id,))
+                conn.commit()
+            finally:
+                conn.close()
 
 
 __all__ = ["SqliteSessionStore"]

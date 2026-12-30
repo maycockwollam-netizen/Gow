@@ -174,10 +174,17 @@
           const pills = (it.files || [])
             .map((f) => `<span class="rounded bg-panel border border-line px-1.5 py-0.5 font-mono text-[10px] text-inkMuted">@${esc(f.split('/').pop())}</span>`)
             .join('');
-          return `<div class="rounded-xl border border-line bg-elevated px-4 py-3 space-y-1.5">
-            ${(it.mode || pills) ? `<div class="flex flex-wrap items-center gap-1.5">
+          const cpActions = it.checkpointId
+            ? `<div class="ml-auto flex items-center gap-1 opacity-75 group-hover:opacity-100 transition">
+                <button type="button" data-rewind-cp="${esc(it.checkpointId)}" class="rewind-cp-btn rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px] text-inkMuted hover:border-amber-500/40 hover:text-amber-300 transition" title="Quay lại chat & file trước lượt này">↺ Rewind</button>
+                <button type="button" data-fork-cp="${esc(it.checkpointId)}" class="fork-cp-btn rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px] text-inkMuted hover:border-sky-500/40 hover:text-sky-300 transition" title="Tạo nhánh hội thoại mới từ trước lượt này">⑂ Fork</button>
+              </div>`
+            : '';
+          return `<div class="group rounded-xl border border-line bg-elevated px-4 py-3 space-y-1.5">
+            ${(it.mode || pills || cpActions) ? `<div class="flex flex-wrap items-center gap-1.5">
               ${it.mode ? `<span class="rounded bg-hover px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-inkMuted">${esc(it.mode)}</span>` : ''}
               ${pills}
+              ${cpActions}
             </div>` : ''}
             <div class="text-[14px] leading-relaxed text-ink">${renderMarkdown(it.text)}</div>
           </div>`;
@@ -204,6 +211,24 @@
           const diffBadge = (it.add || it.del)
             ? `<span class="font-mono text-[10.5px]"><span class="text-emerald-400">+${it.add || 0}</span> <span class="text-rose-400">-${it.del || 0}</span></span>`
             : `<span class="font-mono text-[10.5px] text-inkFaint">${it.status === 'running' ? '...' : `${it.ms || 20}ms`}</span>`;
+          const diags = Array.isArray(it.diagnostics) ? it.diagnostics : [];
+          const errCount = diags.filter((d) => String(d.severity || '').toLowerCase() === 'error').length;
+          const warnCount = diags.length - errCount;
+          const diagBadge = diags.length
+            ? `<span class="rounded border ${errCount ? 'border-rose-500/40 bg-rose-500/15 text-rose-300' : 'border-amber-500/40 bg-amber-500/15 text-amber-300'} px-1.5 py-0.5 font-mono text-[9.5px]">${errCount ? `${errCount} err` : `${warnCount} warn`}</span>`
+            : '';
+          const diagBlock = diags.length
+            ? `<div class="mt-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2 font-mono text-[11px] space-y-1">
+                <div class="text-[10px] uppercase tracking-wider text-amber-300">Auto-Diagnostics (${diags.length})</div>
+                ${diags
+                  .map((d) => {
+                    const isErr = String(d.severity || '').toLowerCase() === 'error';
+                    const loc = d.line ? `L${d.line}${d.col ? `:${d.col}` : ''}` : '';
+                    return `<div class="${isErr ? 'text-rose-300' : 'text-amber-200'} break-words">[${esc(d.source || 'lint')}${d.code ? ` ${esc(d.code)}` : ''}] ${esc(loc)} ${esc(d.message || '')}</div>`;
+                  })
+                  .join('')}
+              </div>`
+            : '';
 
           return `<div class="my-[-6px]">
             <button type="button" data-toggle="${it.id}" data-open="${it.open ? 'true' : 'false'}" class="row-trigger flex h-8 w-full items-center justify-between gap-2 rounded-md px-1.5 text-left hover:bg-white/[0.03] transition">
@@ -213,6 +238,7 @@
                 <span class="truncate font-mono text-xs text-inkMuted">${esc(it.target)}</span>
               </div>
               <div class="flex items-center gap-2 shrink-0">
+                ${diagBadge}
                 ${diffBadge}
                 <i data-lucide="${it.open ? 'chevron-down' : 'chevron-right'}" class="row-chevron h-3.5 w-3.5 text-inkFaint"></i>
               </div>
@@ -220,10 +246,14 @@
             ${
               it.open
                 ? it.diff
-                  ? `<div class="mt-1 mb-1.5 ml-3 overflow-hidden rounded-lg border border-line bg-rail">${renderDiffLines(it.diff)}</div>`
+                  ? `<div class="mt-1 mb-1.5 ml-3 space-y-1.5">
+                      <div class="overflow-hidden rounded-lg border border-line bg-rail">${renderDiffLines(it.diff)}</div>
+                      ${diagBlock}
+                    </div>`
                   : `<div class="mt-1 mb-1.5 ml-3 border-l border-line pl-3 space-y-1.5 font-mono text-[11px]">
                       <pre class="rounded-lg bg-rail border border-line p-2 text-inkMuted">${esc(JSON.stringify(it.input, null, 2))}</pre>
                       ${it.output ? `<pre class="rounded-lg bg-rail border border-line p-2 text-neutral-300">${esc(it.output)}</pre>` : ''}
+                      ${diagBlock}
                     </div>`
                 : ''
             }

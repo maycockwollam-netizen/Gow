@@ -59,6 +59,7 @@ all = [
 ]
 
 [project.scripts]
+gow = "kinetic_sdk.server.gow_cli:main"
 gow-server = "kinetic_sdk.server.cli:main"
 
 [tool.setuptools.packages.find]

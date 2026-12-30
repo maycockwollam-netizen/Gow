@@ -286,6 +286,22 @@ export function buildTerminalWsUrl() {
   return `${base}/terminal/ws${q}`;
 }
 
+export function fetchRepoMap(maxChars = 3500) {
+  const params = new URLSearchParams({ max_chars: String(maxChars) });
+  return requestJson(`/workspace/map?${params.toString()}`);
+}
+
+export function fetchCheckpoints(sessionId) {
+  return requestJson(`/sessions/${encodeURIComponent(sessionId)}/checkpoints`);
+}
+
+export function rewindSession(sessionId, checkpointId, { restoreFiles = true, mode = 'rewind' } = {}) {
+  return requestJson(`/sessions/${encodeURIComponent(sessionId)}/rewind`, {
+    method: 'POST',
+    body: JSON.stringify({ checkpointId, restoreFiles, mode }),
+  });
+}
+
 export async function sendPromptStream({
   sessionId,
   prompt,

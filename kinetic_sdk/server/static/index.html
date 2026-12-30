@@ -7,7 +7,10 @@
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23f4f4f5'/%3E%3Ctext x='16' y='22' font-family='monospace' font-size='18' font-weight='700' text-anchor='middle' fill='%230b0b0b'%3Eg%3C/text%3E%3C/svg%3E" />
   <script src="vendor/tailwindcss.min.js"></script>
   <script src="vendor/lucide.min.js"></script>
+  <script src="vendor/xterm.min.js"></script>
+  <script src="vendor/xterm-addon-fit.min.js"></script>
   <script src="src/tailwind.config.js"></script>
+  <link rel="stylesheet" href="vendor/xterm.css" />
   <link rel="stylesheet" href="styles/tokens.css" />
   <link rel="stylesheet" href="styles/app.css" />
 </head>
@@ -284,6 +287,7 @@
             <button id="term-clear-btn" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[10px] text-inkMuted hover:text-ink transition">Clear</button>
           </div>
         </div>
+        <div id="xterm-container" class="hidden flex-1 min-h-0 p-1.5 bg-[#0a0a0a] overflow-hidden"></div>
         <div id="term-output" class="flex-1 overflow-y-auto p-3 font-mono text-[11.5px] leading-relaxed space-y-2"></div>
         <div class="border-t border-line bg-panel px-3 py-2 flex items-center gap-2 font-mono text-xs">
           <span class="text-emerald-400 shrink-0">$</span>
@@ -326,17 +330,18 @@
           Đang kết nối trực tiếp tới <code class="font-mono text-ink">kinetic_sdk.server</code> (FastAPI + SSE + <code class="font-mono text-ink">AsyncAgent</code>).
         </div>
         <div class="rounded-lg border border-line bg-elevated p-2.5 font-mono text-[11px] space-y-1 text-inkMuted">
-          <div><span class="text-sky-400">GET </span> /api/health · /api/workspace</div>
+          <div><span class="text-sky-400">GET </span> /api/health · /api/workspace · /api/workspace/map</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-amber-400">PUT</span> /api/files/content?path=...</div>
           <div><span class="text-sky-400">GET </span> /api/diffs · <span class="text-sky-400">GET </span> /api/git/branches</div>
           <div><span class="text-emerald-400">POST</span> /api/git/stage · /checkout · /revert · /commit · /push</div>
-          <div><span class="text-emerald-400">POST</span> /api/terminal · <span class="text-amber-400">WS</span> /api/terminal/ws · /uploads</div>
+          <div><span class="text-emerald-400">POST</span> /api/terminal · <span class="text-amber-400">WS</span> /api/terminal/ws (xterm.js)</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-rose-400">DEL</span> /api/memory · /api/audit</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-emerald-400">POST</span> / <span class="text-rose-400">DEL</span> /api/skills(/upload-zip)</div>
           <div><span class="text-sky-400">GET </span> / <span class="text-emerald-400">POST</span> /api/workspaces(/switch)</div>
           <div><span class="text-emerald-400">POST</span> /api/integrations/test</div>
           <div><span class="text-sky-400">GET </span> /api/sessions · <span class="text-emerald-400">POST</span> /api/sessions</div>
           <div><span class="text-emerald-400">POST</span> /api/sessions/{id}/events (SSE)</div>
+          <div><span class="text-sky-400">GET </span> /api/sessions/{id}/checkpoints · <span class="text-amber-400">POST</span> /rewind</div>
           <div><span class="text-amber-400">POST</span> /api/sessions/{id}/approvals/{aid}</div>
           <div><span class="text-rose-400">POST</span> /api/sessions/{id}/cancel · /compact</div>
           <div><span class="text-emerald-400">POST</span> / <span class="text-rose-400">DEL</span> /api/sessions/{id}/worktree(/merge)</div>
@@ -344,18 +349,17 @@
         </div>
         <div class="space-y-1.5">
           <div class="flex items-center justify-between">
-            <span class="font-medium text-ink">Khởi chạy Gow Web Server</span>
+            <span class="font-medium text-ink">Khởi chạy Gow Server &amp; CLI</span>
             <button id="copy-api-btn" type="button" class="rounded border border-line bg-elevated px-2 py-0.5 text-[11px] text-inkMuted hover:text-ink">Copy</button>
           </div>
           <pre id="api-code" class="rounded-lg border border-line bg-elevated p-3 font-mono text-[10.5px] leading-relaxed text-neutral-300 overflow-x-auto">pip install -e ".[server,llm]"
 export OPENAI_API_KEY="sk-..."   # hoặc nhập trong Settings -> LLM
 python web_server.py --workspace . --port 8000
 
-# Hoặc embed vào FastAPI có sẵn:
-from pathlib import Path
-from kinetic_sdk.server import ServerConfig, create_app
-
-app = create_app(ServerConfig(workspace_root=Path(".")))</pre>
+# Hoặc dùng trực tiếp từ terminal (chia sẻ chung sessions.db với Web UI):
+gow "giải thích kiến trúc repo này"
+git diff | gow -m review "review diff này"
+gow --server http://127.0.0.1:8000</pre>
         </div>
       </div>
     </aside>
@@ -471,7 +475,7 @@ app = create_app(ServerConfig(workspace_root=Path(".")))</pre>
     </div>
   </div>
 
-  <script src="src/bundle.js?v=6" defer></script>
+  <script src="src/bundle.js?v=8" defer></script>
 
 </body>
 </html>

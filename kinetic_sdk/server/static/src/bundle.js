@@ -420,6 +420,22 @@ function buildTerminalWsUrl() {
   return `${base}/terminal/ws${q}`;
 }
 
+function fetchRepoMap(maxChars = 3500) {
+  const params = new URLSearchParams({ max_chars: String(maxChars) });
+  return requestJson(`/workspace/map?${params.toString()}`);
+}
+
+function fetchCheckpoints(sessionId) {
+  return requestJson(`/sessions/${encodeURIComponent(sessionId)}/checkpoints`);
+}
+
+function rewindSession(sessionId, checkpointId, { restoreFiles = true, mode = 'rewind' } = {}) {
+  return requestJson(`/sessions/${encodeURIComponent(sessionId)}/rewind`, {
+    method: 'POST',
+    body: JSON.stringify({ checkpointId, restoreFiles, mode }),
+  });
+}
+
 async function sendPromptStream({
   sessionId,
   prompt,
@@ -575,6 +591,14 @@ async function sendPromptStream({
         skillError: '',
         integrationTestStatus: {},
         workspaces: [],
+        gitBranches: [],
+        ptyMode: false,
+        ptyConnected: false,
+        ptySocket: null,
+        ptyOutput: '',
+        ptyTerm: null,
+        ptyFitAddon: null,
+        ptyResizeObs: null,
         running: false,
         pendingApproval: null,
         timers: [],
@@ -596,6 +620,8 @@ async function sendPromptStream({
           apiKey: '',
           subagentsEnabled: true,
           persistentMemory: true,
+          repoMapEnabled: true,
+          autoDiagnostics: true,
           condenserEnabled: true,
           condenserKind: 'llm_summarizing',
           condenserMaxSize: 240,
@@ -955,10 +981,17 @@ async function sendPromptStream({
           const pills = (it.files || [])
             .map((f) => `<span class="rounded bg-panel border border-line px-1.5 py-0.5 font-mono text-[10px] text-inkMuted">@${esc(f.split('/').pop())}</span>`)
             .join('');
-          return `<div class="rounded-xl border border-line bg-elevated px-4 py-3 space-y-1.5">
-            ${(it.mode || pills) ? `<div class="flex flex-wrap items-center gap-1.5">
+          const cpActions = it.checkpointId
+            ? `<div class="ml-auto flex items-center gap-1 opacity-75 group-hover:opacity-100 transition">
+                <button type="button" data-rewind-cp="${esc(it.checkpointId)}" class="rewind-cp-btn rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px] text-inkMuted hover:border-amber-500/40 hover:text-amber-300 transition" title="Quay lại chat & file trước lượt này">↺ Rewind</button>
+                <button type="button" data-fork-cp="${esc(it.checkpointId)}" class="fork-cp-btn rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[10px] text-inkMuted hover:border-sky-500/40 hover:text-sky-300 transition" title="Tạo nhánh hội thoại mới từ trước lượt này">⑂ Fork</button>
+              </div>`
+            : '';
+          return `<div class="group rounded-xl border border-line bg-elevated px-4 py-3 space-y-1.5">
+            ${(it.mode || pills || cpActions) ? `<div class="flex flex-wrap items-center gap-1.5">
               ${it.mode ? `<span class="rounded bg-hover px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-inkMuted">${esc(it.mode)}</span>` : ''}
               ${pills}
+              ${cpActions}
             </div>` : ''}
             <div class="text-[14px] leading-relaxed text-ink">${renderMarkdown(it.text)}</div>
           </div>`;
@@ -985,6 +1018,24 @@ async function sendPromptStream({
           const diffBadge = (it.add || it.del)
             ? `<span class="font-mono text-[10.5px]"><span class="text-emerald-400">+${it.add || 0}</span> <span class="text-rose-400">-${it.del || 0}</span></span>`
             : `<span class="font-mono text-[10.5px] text-inkFaint">${it.status === 'running' ? '...' : `${it.ms || 20}ms`}</span>`;
+          const diags = Array.isArray(it.diagnostics) ? it.diagnostics : [];
+          const errCount = diags.filter((d) => String(d.severity || '').toLowerCase() === 'error').length;
+          const warnCount = diags.length - errCount;
+          const diagBadge = diags.length
+            ? `<span class="rounded border ${errCount ? 'border-rose-500/40 bg-rose-500/15 text-rose-300' : 'border-amber-500/40 bg-amber-500/15 text-amber-300'} px-1.5 py-0.5 font-mono text-[9.5px]">${errCount ? `${errCount} err` : `${warnCount} warn`}</span>`
+            : '';
+          const diagBlock = diags.length
+            ? `<div class="mt-1.5 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2 font-mono text-[11px] space-y-1">
+                <div class="text-[10px] uppercase tracking-wider text-amber-300">Auto-Diagnostics (${diags.length})</div>
+                ${diags
+                  .map((d) => {
+                    const isErr = String(d.severity || '').toLowerCase() === 'error';
+                    const loc = d.line ? `L${d.line}${d.col ? `:${d.col}` : ''}` : '';
+                    return `<div class="${isErr ? 'text-rose-300' : 'text-amber-200'} break-words">[${esc(d.source || 'lint')}${d.code ? ` ${esc(d.code)}` : ''}] ${esc(loc)} ${esc(d.message || '')}</div>`;
+                  })
+                  .join('')}
+              </div>`
+            : '';
 
           return `<div class="my-[-6px]">
             <button type="button" data-toggle="${it.id}" data-open="${it.open ? 'true' : 'false'}" class="row-trigger flex h-8 w-full items-center justify-between gap-2 rounded-md px-1.5 text-left hover:bg-white/[0.03] transition">
@@ -994,6 +1045,7 @@ async function sendPromptStream({
                 <span class="truncate font-mono text-xs text-inkMuted">${esc(it.target)}</span>
               </div>
               <div class="flex items-center gap-2 shrink-0">
+                ${diagBadge}
                 ${diffBadge}
                 <i data-lucide="${it.open ? 'chevron-down' : 'chevron-right'}" class="row-chevron h-3.5 w-3.5 text-inkFaint"></i>
               </div>
@@ -1001,10 +1053,14 @@ async function sendPromptStream({
             ${
               it.open
                 ? it.diff
-                  ? `<div class="mt-1 mb-1.5 ml-3 overflow-hidden rounded-lg border border-line bg-rail">${renderDiffLines(it.diff)}</div>`
+                  ? `<div class="mt-1 mb-1.5 ml-3 space-y-1.5">
+                      <div class="overflow-hidden rounded-lg border border-line bg-rail">${renderDiffLines(it.diff)}</div>
+                      ${diagBlock}
+                    </div>`
                   : `<div class="mt-1 mb-1.5 ml-3 border-l border-line pl-3 space-y-1.5 font-mono text-[11px]">
                       <pre class="rounded-lg bg-rail border border-line p-2 text-inkMuted">${esc(JSON.stringify(it.input, null, 2))}</pre>
                       ${it.output ? `<pre class="rounded-lg bg-rail border border-line p-2 text-neutral-300">${esc(it.output)}</pre>` : ''}
+                      ${diagBlock}
                     </div>`
                 : ''
             }
@@ -1272,30 +1328,44 @@ async function sendPromptStream({
             </div><pre class="text-neutral-300">${esc(previewContent)}</pre>`;
         }
 
-        // Terminal (PTY WebSocket with ANSI colors, or Exec history fallback)
+        // Terminal (Real vendored xterm.js PTY WebSocket, or ANSI/Exec fallback)
         const ptyDot = $('pty-status-dot');
         const ptyLabel = $('pty-status-label');
         const ptyToggle = $('pty-mode-toggle');
+        const xtermEl = $('xterm-container');
+        const termOutEl = $('term-output');
+        const hasXterm = typeof window !== 'undefined' && typeof window.Terminal === 'function' && Boolean(xtermEl);
         if (ptyDot && ptyLabel && ptyToggle) {
           ptyDot.className = state.ptyMode
             ? (state.ptyConnected ? 'h-1.5 w-1.5 rounded-full bg-emerald-400' : 'h-1.5 w-1.5 rounded-full bg-amber-400 pulse-dot')
             : 'h-1.5 w-1.5 rounded-full bg-neutral-500';
-          ptyLabel.textContent = state.ptyMode ? (state.ptyConnected ? 'pty live' : 'pty connecting') : 'exec';
+          ptyLabel.textContent = state.ptyMode
+            ? (state.ptyConnected ? (hasXterm ? 'xterm pty' : 'pty live') : 'pty connecting')
+            : 'exec';
           ptyToggle.textContent = state.ptyMode ? 'Exec mode' : 'PTY WS';
         }
-        if (state.ptyMode) {
-          $('term-output').innerHTML = `<pre class="whitespace-pre-wrap break-all text-neutral-200">${ansiToHtml(state.ptyOutput || 'Đang mở shell PTY...\n')}</pre>`;
+        if (state.ptyMode && hasXterm) {
+          xtermEl.classList.remove('hidden');
+          termOutEl.classList.add('hidden');
+          ensureXtermMounted();
+          fitXterm();
         } else {
-          $('term-output').innerHTML = state.terminal
-            .map(
-              (t) => `<div class="space-y-0.5">
-                <div class="text-neutral-200"><span class="text-emerald-400">$</span> ${esc(t.cmd)}</div>
-                <pre class="text-inkMuted pl-3">${esc(t.out)}</pre>
-              </div>`
-            )
-            .join('');
+          if (xtermEl) xtermEl.classList.add('hidden');
+          termOutEl.classList.remove('hidden');
+          if (state.ptyMode) {
+            termOutEl.innerHTML = `<pre class="whitespace-pre-wrap break-all text-neutral-200">${ansiToHtml(state.ptyOutput || 'Đang mở shell PTY...\n')}</pre>`;
+          } else {
+            termOutEl.innerHTML = state.terminal
+              .map(
+                (t) => `<div class="space-y-0.5">
+                  <div class="text-neutral-200"><span class="text-emerald-400">$</span> ${esc(t.cmd)}</div>
+                  <pre class="text-inkMuted pl-3">${esc(t.out)}</pre>
+                </div>`
+              )
+              .join('');
+          }
+          termOutEl.scrollTop = termOutEl.scrollHeight;
         }
-        $('term-output').scrollTop = $('term-output').scrollHeight;
 
         // Events / Audit Log
         $('ev-tokens').textContent = s.tokens.toLocaleString();
@@ -1353,6 +1423,12 @@ async function sendPromptStream({
         const target = $(`pane-${tab}`);
         target.classList.remove('hidden');
         if (['files', 'tasks', 'terminal', 'events'].includes(tab)) target.classList.add('flex');
+        if (tab === 'terminal' && state.ptyMode) {
+          requestAnimationFrame(() => {
+            fitXterm();
+            if (state.ptyTerm) state.ptyTerm.focus();
+          });
+        }
       }
 
       function emit(s, type, payload) {
@@ -1411,6 +1487,72 @@ async function sendPromptStream({
         return open ? `${out}</span>` : out;
       }
 
+      function sendPtyResize(cols, rows) {
+        if (state.ptySocket && state.ptySocket.readyState === WebSocket.OPEN && cols > 0 && rows > 0) {
+          state.ptySocket.send(JSON.stringify({ type: 'resize', cols, rows }));
+        }
+      }
+
+      function fitXterm() {
+        if (!state.ptyTerm || !state.ptyFitAddon) return;
+        const el = $('xterm-container');
+        if (!el || el.classList.contains('hidden') || el.offsetWidth === 0 || el.offsetHeight === 0) return;
+        try {
+          state.ptyFitAddon.fit();
+          sendPtyResize(state.ptyTerm.cols, state.ptyTerm.rows);
+        } catch (_) {}
+      }
+
+      function ensureXtermMounted() {
+        const container = $('xterm-container');
+        if (!container || typeof window === 'undefined' || typeof window.Terminal !== 'function') return null;
+        if (state.ptyTerm) return state.ptyTerm;
+        const term = new window.Terminal({
+          cursorBlink: true,
+          fontSize: 12,
+          lineHeight: 1.25,
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+          scrollback: 3000,
+          theme: {
+            background: '#0a0a0a',
+            foreground: '#e5e5e5',
+            cursor: '#f4f4f5',
+            selectionBackground: 'rgba(255, 255, 255, 0.22)',
+            black: '#171717',
+            red: '#f87171',
+            green: '#34d399',
+            yellow: '#fbbf24',
+            blue: '#60a5fa',
+            magenta: '#e879f9',
+            cyan: '#22d3ee',
+            white: '#e5e5e5',
+          },
+        });
+        const FitCtor = window.FitAddon && (window.FitAddon.FitAddon || window.FitAddon);
+        let fitAddon = null;
+        if (typeof FitCtor === 'function') {
+          fitAddon = new FitCtor();
+          term.loadAddon(fitAddon);
+        }
+        container.innerHTML = '';
+        term.open(container);
+        term.onData((data) => {
+          sendPtyInput(data);
+        });
+        term.onResize((sz) => {
+          sendPtyResize(sz.cols, sz.rows);
+        });
+        if (typeof ResizeObserver === 'function') {
+          const obs = new ResizeObserver(() => fitXterm());
+          obs.observe(container);
+          state.ptyResizeObs = obs;
+        }
+        state.ptyTerm = term;
+        state.ptyFitAddon = fitAddon;
+        requestAnimationFrame(() => fitXterm());
+        return term;
+      }
+
       function disconnectPtyTerminal() {
         if (state.ptySocket) {
           try { state.ptySocket.close(); } catch (_) {}
@@ -1438,35 +1580,57 @@ async function sendPromptStream({
         state.ptyConnected = false;
         state.ptyOutput = '';
         renderWorkspacePanel();
+        const term = ensureXtermMounted();
+        if (term) {
+          term.reset();
+          term.writeln('\x1b[90mConnecting to Gow PTY WebSocket...\x1b[0m');
+        }
         try {
           const ws = new WebSocket(buildTerminalWsUrl());
           state.ptySocket = ws;
           ws.onopen = () => {
             state.ptyConnected = true;
             renderWorkspacePanel();
+            fitXterm();
+            if (state.ptyTerm) state.ptyTerm.focus();
           };
           ws.onmessage = (ev) => {
             try {
               const msg = JSON.parse(ev.data);
               if (msg.type === 'output' && typeof msg.data === 'string') {
-                state.ptyOutput = (state.ptyOutput + msg.data).slice(-40000);
-                renderWorkspacePanel();
+                if (state.ptyTerm) {
+                  state.ptyTerm.write(msg.data);
+                } else {
+                  state.ptyOutput = (state.ptyOutput + msg.data).slice(-40000);
+                  renderWorkspacePanel();
+                }
               } else if (msg.type === 'ready') {
                 state.ptyConnected = true;
-                state.ptyOutput += `[PTY ready: ${msg.cwd}]\n`;
+                if (state.ptyTerm) {
+                  state.ptyTerm.writeln(`\x1b[32m[PTY ready: ${msg.cwd}]\x1b[0m`);
+                  fitXterm();
+                } else {
+                  state.ptyOutput += `[PTY ready: ${msg.cwd}]\n`;
+                }
                 renderWorkspacePanel();
               } else if (msg.type === 'exit') {
-                state.ptyOutput += `\n[process exited ${msg.code}]\n`;
+                if (state.ptyTerm) state.ptyTerm.writeln(`\r\n\x1b[33m[process exited ${msg.code}]\x1b[0m`);
+                else state.ptyOutput += `\n[process exited ${msg.code}]\n`;
                 state.ptyConnected = false;
                 renderWorkspacePanel();
               } else if (msg.type === 'error') {
-                state.ptyOutput += `\n[PTY error: ${msg.error}]\n`;
+                if (state.ptyTerm) state.ptyTerm.writeln(`\r\n\x1b[31m[PTY error: ${msg.error}]\x1b[0m`);
+                else state.ptyOutput += `\n[PTY error: ${msg.error}]\n`;
                 state.ptyConnected = false;
                 renderWorkspacePanel();
               }
             } catch (_) {
-              state.ptyOutput = (state.ptyOutput + String(ev.data || '')).slice(-40000);
-              renderWorkspacePanel();
+              const txt = String(ev.data || '');
+              if (state.ptyTerm) state.ptyTerm.write(txt);
+              else {
+                state.ptyOutput = (state.ptyOutput + txt).slice(-40000);
+                renderWorkspacePanel();
+              }
             }
           };
           ws.onerror = () => {
@@ -1899,6 +2063,22 @@ async function sendPromptStream({
         } else if (tab === 'agent') {
           const memCount = state.memorySummary ? Number(state.memorySummary.count || 0) : null;
           html = `
+            <div class="rounded-xl border border-line bg-panel p-3.5 space-y-3">
+              <div class="flex items-center justify-between gap-2">
+                <div>
+                  <div class="font-medium text-ink">AST Repo-Map (Code Intelligence)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Tự động lập bản đồ cấu trúc class/hàm bằng AST và bơm vào system prompt để agent tìm đúng file nhanh hơn.</div>
+                </div>
+                <input type="checkbox" data-sfield="repoMapEnabled" ${d.repoMapEnabled !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+              </div>
+              <div class="flex items-center justify-between gap-2 border-t border-line pt-3">
+                <div>
+                  <div class="font-medium text-ink">Post-Edit Auto-Diagnostics</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Chạy kiểm tra cú pháp / ruff / node sau mỗi lần sửa file và tự động báo lỗi lại cho LLM sửa ngay.</div>
+                </div>
+                <input type="checkbox" data-sfield="autoDiagnostics" ${d.autoDiagnostics !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+              </div>
+            </div>
             <div class="rounded-xl border border-line bg-panel p-3.5 space-y-2.5">
               <div class="flex items-center justify-between gap-2">
                 <div>
@@ -2429,9 +2609,21 @@ async function sendPromptStream({
                 if (p.runtimeMode) s.runtimeMode = p.runtimeMode;
                 if (Object.prototype.hasOwnProperty.call(p, 'worktreeBranch')) s.worktreeBranch = p.worktreeBranch || null;
                 if (p.userItem && p.userItem.id) userItem.id = p.userItem.id;
+                if (p.userItem && p.userItem.checkpointId) userItem.checkpointId = p.userItem.checkpointId;
               } else if (evType === 'agent.turn_started') {
                 if (typeof p.iteration === 'number') s.iterations = p.iteration;
                 if (typeof p.maxIterations === 'number') s.maxIterations = p.maxIterations;
+              } else if (evType === 'agent.reasoning_trace') {
+                const thId = p.id || uid('th');
+                if (!s.items.some((x) => x.id === thId)) {
+                  s.items.push({
+                    id: thId,
+                    kind: 'thought',
+                    duration: p.duration || 'thinking',
+                    text: p.text || '',
+                    open: false,
+                  });
+                }
               } else if (evType === 'tool.started') {
                 const tid = p.id || uid('t');
                 if (!s.items.some((x) => x.id === tid)) {
@@ -2453,6 +2645,37 @@ async function sendPromptStream({
                   target.status = p.status || (p.isError ? 'denied' : 'done');
                   target.ms = p.ms || 1;
                   target.output = p.output || '';
+                  if (Array.isArray(p.diff)) target.diff = p.diff;
+                  if (typeof p.add === 'number') target.add = p.add;
+                  if (typeof p.del === 'number') target.del = p.del;
+                  if (Array.isArray(p.diagnostics) && p.diagnostics.length) {
+                    target.diagnostics = p.diagnostics;
+                    if (p.diagnostics.some((d) => String(d.severity || '').toLowerCase() === 'error')) {
+                      target.open = true;
+                    }
+                  }
+                }
+              } else if (evType === 'gate.started') {
+                s.gateStatus = 'RUNNING';
+                if (p.item && !s.items.some((x) => x.id === p.item.id)) {
+                  s.items.push(p.item);
+                }
+              } else if (evType === 'gate.command_started') {
+                const tg = s.items.find((x) => x.id === p.id);
+                if (tg && Array.isArray(tg.commands) && tg.commands[p.index]) {
+                  tg.commands[p.index].status = 'running';
+                }
+              } else if (evType === 'gate.command_finished') {
+                const tg = s.items.find((x) => x.id === p.id);
+                if (tg && Array.isArray(tg.commands) && tg.commands[p.index]) {
+                  tg.commands[p.index].status = p.status;
+                  tg.commands[p.index].exit = p.exit;
+                  tg.commands[p.index].tail = p.tail || '';
+                }
+                if (p.gateStatus) s.gateStatus = p.gateStatus;
+                if (p.done && tg) {
+                  tg.status = p.gateStatus === 'PASS' ? 'pass' : 'fail';
+                  tg.open = p.gateStatus !== 'PASS';
                 }
               } else if (evType === 'permission.requested') {
                 const apId = p.approvalId || uid('ap');
@@ -2938,6 +3161,42 @@ async function sendPromptStream({
           }
           return;
         }
+        const rw = e.target.closest('.rewind-cp-btn');
+        if (rw) {
+          const cpId = rw.getAttribute('data-rewind-cp');
+          if (!cpId || state.running || !state.backendConnected) return;
+          const active = cur();
+          rewindSession(active.id, cpId, { restoreFiles: true, mode: 'rewind' })
+            .then((res) => {
+              if (res && res.session) {
+                mergeServerSession(active, res.session);
+                state.fileCache = {};
+                renderAll();
+                refreshDiffsFromBackend();
+                toast('Đã quay lại checkpoint (chat + files)');
+              }
+            })
+            .catch((err) => toast(`Lỗi rewind: ${err.message}`));
+          return;
+        }
+        const fk = e.target.closest('.fork-cp-btn');
+        if (fk) {
+          const cpId = fk.getAttribute('data-fork-cp');
+          if (!cpId || state.running || !state.backendConnected) return;
+          const active = cur();
+          rewindSession(active.id, cpId, { restoreFiles: false, mode: 'fork' })
+            .then((res) => {
+              if (res && res.session) {
+                state.sessions.unshift(res.session);
+                state.activeSessionId = res.session.id;
+                renderAll();
+                refreshDiffsFromBackend();
+                toast('Đã tạo nhánh hội thoại (fork) từ checkpoint');
+              }
+            })
+            .catch((err) => toast(`Lỗi fork: ${err.message}`));
+          return;
+        }
         const cp = e.target.closest('.copy-code-btn');
         if (cp) copyText(decodeURIComponent(cp.getAttribute('data-copy-code')), 'Đã copy code');
       });
@@ -2962,8 +3221,12 @@ async function sendPromptStream({
       }
       if ($('term-clear-btn')) {
         $('term-clear-btn').addEventListener('click', () => {
-          if (state.ptyMode) state.ptyOutput = '';
-          else state.terminal = [];
+          if (state.ptyMode) {
+            state.ptyOutput = '';
+            if (state.ptyTerm) state.ptyTerm.clear();
+          } else {
+            state.terminal = [];
+          }
           renderWorkspacePanel();
         });
       }
@@ -2977,7 +3240,7 @@ async function sendPromptStream({
         const cmd = e.target.value;
         e.target.value = '';
         if (state.ptyMode && state.ptyConnected) {
-          sendPtyInput(`${cmd}\n`);
+          sendPtyInput(`${cmd}\r`);
           return;
         }
         const trimmed = cmd.trim();

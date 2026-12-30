@@ -10,6 +10,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from kinetic_sdk.server.checkpoints import (
+    capture_workspace_tree,
+    restore_workspace_tree,
+)
+from kinetic_sdk.server.code_intel import (
+    build_repo_map,
+    run_file_diagnostics,
+)
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
@@ -71,6 +79,10 @@ __all__ = [
     "SettingsStore",
     "SqliteSessionStore",
     "WebServerPermissionPolicy",
+    "build_repo_map",
+    "capture_workspace_tree",
     "create_app",
+    "restore_workspace_tree",
+    "run_file_diagnostics",
     "run_server",
 ]
