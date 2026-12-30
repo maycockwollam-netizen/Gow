@@ -1,0 +1,17 @@
+/* OpenCode / OpenHands inspired monochrome design tokens */
+:root {
+  --bg-canvas: #0b0b0b;
+  --bg-rail: #101010;
+  --bg-panel: #141414;
+  --bg-elevated: #171717;
+  --bg-hover: #212121;
+  --border-line: #1f1f1f;
+  --border-strong: #2d2d2d;
+  --text-ink: #e5e5e5;
+  --text-muted: #9a9a9a;
+  --text-faint: #666666;
+  --accent-ok: #34d399;
+  --accent-warn: #fbbf24;
+  --accent-err: #fb7185;
+  --ease-snappy: cubic-bezier(0.22, 1, 0.36, 1);
+}

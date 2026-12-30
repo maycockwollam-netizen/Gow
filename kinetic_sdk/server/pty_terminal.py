@@ -3,16 +3,33 @@
 from __future__ import annotations
 
 import errno
-import fcntl
 import os
-import pty
 import shutil
 import signal
 import struct
 import subprocess
-import termios
+import sys
 import time
 from pathlib import Path
+from typing import Any
+
+_POSIX_PTY_AVAILABLE = sys.platform != "win32"
+fcntl: Any = None
+pty: Any = None
+termios: Any = None
+if _POSIX_PTY_AVAILABLE:  # pragma: no branch
+    try:
+        import fcntl as _fcntl
+        import pty as _pty
+        import termios as _termios
+
+        fcntl = _fcntl
+        pty = _pty
+        termios = _termios
+    except ImportError:  # pragma: no cover - non-POSIX
+        _POSIX_PTY_AVAILABLE = False
+
+_MAX_WRITE_BYTES = 64 * 1024
 
 
 def _default_shell() -> str:
@@ -30,6 +47,8 @@ class PtySession:
         cols: int = 100,
         rows: int = 28,
     ) -> None:
+        if not _POSIX_PTY_AVAILABLE or pty is None or fcntl is None or termios is None:
+            raise RuntimeError("Interactive POSIX PTY is not supported on this platform")
         self.cwd = Path(cwd).expanduser().resolve()
         self.master_fd, slave_fd = pty.openpty()
         merged_env = {
@@ -61,7 +80,7 @@ class PtySession:
 
     def resize(self, cols: int, rows: int) -> None:
         """Update PTY window dimensions, clamped to safe bounds."""
-        if self._closed:
+        if self._closed or fcntl is None or termios is None:
             return
         safe_cols = max(10, min(400, int(cols)))
         safe_rows = max(4, min(120, int(rows)))
@@ -72,19 +91,21 @@ class PtySession:
             pass
 
     def write(self, data: str) -> None:
-        """Write UTF-8 terminal input bytes to the PTY master."""
+        """Write UTF-8 terminal input bytes to the PTY master with bounded retries."""
         if self._closed or not data:
             return
-        raw = data.encode("utf-8", errors="replace")
+        raw = data.encode("utf-8", errors="replace")[:_MAX_WRITE_BYTES]
         view = memoryview(raw)
         offset = 0
-        while offset < len(raw):
+        attempts = 0
+        while offset < len(raw) and attempts < 100:
             try:
                 written = os.write(self.master_fd, view[offset:])
                 if written <= 0:
                     break
                 offset += written
             except BlockingIOError:
+                attempts += 1
                 time.sleep(0.005)
             except OSError:
                 break

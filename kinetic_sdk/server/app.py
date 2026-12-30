@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import time
+from collections import defaultdict
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import (
     Depends,
@@ -152,6 +155,29 @@ def _extract_request_token(request: Request) -> str:
     return (request.cookies.get("gow_token") or "").strip()
 
 
+def _is_ws_origin_allowed(ws: WebSocket, cors_origins: tuple[str, ...]) -> bool:
+    """Validate WebSocket Origin header to prevent Cross-Site WebSocket Hijacking."""
+    origin = (ws.headers.get("origin") or "").strip()
+    if not origin:
+        # Non-browser clients (CLI, tests) omit Origin
+        return True
+    if "*" in cors_origins:
+        return True
+    norm_origin = origin.rstrip("/")
+    allowed_set = {o.rstrip("/") for o in cors_origins}
+    if norm_origin in allowed_set:
+        return True
+    host_hdr = (ws.headers.get("host") or "").strip().lower()
+    parsed = urlparse(norm_origin)
+    if host_hdr and parsed.netloc.lower() == host_hdr:
+        return True
+    return False
+
+
+_AUTH_FAIL_WINDOW_SECONDS = 60.0
+_AUTH_MAX_FAILS_PER_WINDOW = 20
+
+
 def create_app(
     config: ServerConfig | None = None,
     *,
@@ -185,11 +211,23 @@ def create_app(
         allow_headers=["*"],
     )
 
+    @app.middleware("http")
+    async def add_security_headers(request: Request, call_next: Any) -> Any:
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        return response
+
     # Expose internals on app.state for tests & embedding
     app.state.config = cfg
     app.state.settings_store = settings_store
     app.state.session_manager = sessions
     app.state.mcp_manager = mcp_manager
+    app.state.active_ptys = 0
+    auth_failures: dict[str, list[float]] = defaultdict(list)
 
     def require_auth(request: Request) -> None:
         if not cfg.auth_token:
@@ -218,11 +256,24 @@ def create_app(
         }
 
     @app.post("/api/auth/verify")
-    async def verify_auth(req: AuthVerifyRequest) -> dict[str, Any]:
+    async def verify_auth(req: AuthVerifyRequest, request: Request) -> dict[str, Any]:
         if not cfg.auth_token:
             return {"ok": True, "authRequired": False}
+        client_ip = request.client.host if request.client else "unknown"
+        now = time.monotonic()
+        recent = [
+            ts for ts in auth_failures[client_ip] if now - ts < _AUTH_FAIL_WINDOW_SECONDS
+        ]
+        auth_failures[client_ip] = recent
+        if len(recent) >= _AUTH_MAX_FAILS_PER_WINDOW:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed authentication attempts; try again later",
+            )
         if not req.token or not hmac.compare_digest(req.token, cfg.auth_token):
+            auth_failures[client_ip].append(now)
             raise HTTPException(status_code=401, detail="Invalid token")
+        auth_failures.pop(client_ip, None)
         return {"ok": True, "authRequired": True}
 
     # --- Workspace -----------------------------------------------------
@@ -396,6 +447,9 @@ def create_app(
         if not cfg.allow_terminal:
             await ws.close(code=1008, reason="Terminal disabled")
             return
+        if not _is_ws_origin_allowed(ws, cfg.cors_origins):
+            await ws.close(code=1008, reason="Origin not allowed")
+            return
         if cfg.auth_token:
             supplied = (ws.query_params.get("token") or "").strip()
             if not supplied:
@@ -409,13 +463,18 @@ def create_app(
             if not supplied or not hmac.compare_digest(supplied, cfg.auth_token):
                 await ws.close(code=1008, reason="Authentication required")
                 return
+        if app.state.active_ptys >= cfg.max_pty_sessions:
+            await ws.close(code=1008, reason="Too many active terminal sessions")
+            return
 
         await ws.accept()
+        app.state.active_ptys += 1
         cwd = sessions.config.workspace_root
         runtime_env = sessions.settings_store.get_runtime_env() or None
         try:
             pty_sess = PtySession(cwd, env=runtime_env)
         except Exception as exc:  # noqa: BLE001
+            app.state.active_ptys = max(0, app.state.active_ptys - 1)
             await ws.send_json({"type": "error", "error": f"Failed to start PTY: {exc}"})
             await ws.close(code=1011)
             return
@@ -450,20 +509,25 @@ def create_app(
 
         sender_task = asyncio.create_task(_pump_output())
         await ws.send_json({"type": "ready", "cwd": str(cwd)})
+        idle_timeout = max(5.0, float(cfg.pty_idle_timeout_seconds))
         try:
             while True:
-                raw_msg = await ws.receive_text()
+                try:
+                    raw_msg = await asyncio.wait_for(ws.receive_text(), timeout=idle_timeout)
+                except asyncio.TimeoutError:
+                    await ws.send_json({"type": "exit", "code": 0, "reason": "idle timeout"})
+                    break
                 try:
                     msg = json.loads(raw_msg)
                 except json.JSONDecodeError:
-                    pty_sess.write(raw_msg)
+                    await asyncio.to_thread(pty_sess.write, raw_msg)
                     continue
                 if not isinstance(msg, dict):
-                    pty_sess.write(raw_msg)
+                    await asyncio.to_thread(pty_sess.write, raw_msg)
                     continue
                 mtype = str(msg.get("type") or "")
                 if mtype == "input":
-                    pty_sess.write(str(msg.get("data") or ""))
+                    await asyncio.to_thread(pty_sess.write, str(msg.get("data") or ""))
                 elif mtype == "resize":
                     cols = int(msg.get("cols") or 100)
                     rows = int(msg.get("rows") or 28)
@@ -483,7 +547,8 @@ def create_app(
                 await sender_task
             except BaseException:  # noqa: BLE001
                 pass
-            pty_sess.close()
+            await asyncio.to_thread(pty_sess.close)
+            app.state.active_ptys = max(0, app.state.active_ptys - 1)
 
     @app.post("/api/uploads", dependencies=auth_dep)
     async def upload_file(req: UploadRequest) -> dict[str, Any]:
@@ -518,7 +583,13 @@ def create_app(
     @app.post("/api/mcp/test", dependencies=auth_dep)
     async def test_mcp(payload: dict[str, Any]) -> dict[str, Any]:
         secret_map = sessions.settings_store.get_secret_map()
-        return await asyncio.to_thread(mcp_manager.test_server, payload, secret_map)
+        return await asyncio.to_thread(
+            mcp_manager.test_server,
+            payload,
+            secret_map,
+            allow_stdio=cfg.allow_terminal,
+            block_private_urls=cfg.block_private_urls,
+        )
 
     @app.post("/api/integrations/test", dependencies=auth_dep)
     async def test_integration(req: IntegrationTestRequest) -> dict[str, Any]:

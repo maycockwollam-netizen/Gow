@@ -118,6 +118,9 @@ class TerminalTool(Tool):
         max_output_chars: int = DEFAULT_MAX_OUTPUT_CHARS,
         env: dict[str, str] | None = None,
         shell: str = "/bin/sh",
+        memory_limit: str | None = None,
+        cpu_limit: float | None = None,
+        pids_limit: int | None = None,
     ) -> None:
         """Create the tool.
 
@@ -131,6 +134,9 @@ class TerminalTool(Tool):
                 (``0`` disables truncation).
             env: Extra environment variables for the child process.
             shell: Shell used for ``-lc`` (tests use a different one rarely).
+            memory_limit: Optional Docker memory limit (e.g. ``"4g"``).
+            cpu_limit: Optional Docker CPU core limit (e.g. ``2.0``).
+            pids_limit: Optional Docker process count limit.
         """
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be positive")
@@ -142,6 +148,9 @@ class TerminalTool(Tool):
         self.max_output_chars = max_output_chars
         self.env = dict(env or {})
         self.shell = shell
+        self.memory_limit = memory_limit
+        self.cpu_limit = cpu_limit
+        self.pids_limit = pids_limit
 
     # --- Tool API -------------------------------------------------------
 
@@ -233,6 +242,9 @@ class TerminalTool(Tool):
                 self.image,
                 workdir="/workspace",
                 volumes=[f"{self.root}:/workspace"],
+                memory_limit=self.memory_limit,
+                cpu_limit=self.cpu_limit,
+                pids_limit=self.pids_limit,
             ) + argv
         return argv
 

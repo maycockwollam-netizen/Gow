@@ -116,13 +116,50 @@ def capture_workspace_tree(
     return clean_id, "fs_copy"
 
 
+def _list_git_non_ignored_files(root: Path) -> set[str] | None:
+    """List tracked + untracked non-ignored files in a git repo (never matches .gitignore)."""
+    proc = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=str(root),
+        capture_output=True,
+        timeout=15.0,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    found: set[str] = set()
+    for raw_entry in proc.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        rel = raw_entry.decode("utf-8", errors="surrogateescape")
+        if not _is_protected_rel(rel):
+            found.add(rel)
+    return found
+
+
+def cleanup_checkpoint_fallback(
+    fallback_dir: Path,
+    tree_sha: str,
+    snapshot_kind: str,
+) -> bool:
+    """Remove an ``fs_copy`` checkpoint directory on disk if present."""
+    if snapshot_kind != "fs_copy" or not _SAFE_CP_ID_RE.match(tree_sha):
+        return False
+    base = Path(fallback_dir).resolve()
+    target = (base / tree_sha).resolve()
+    if base not in target.parents or not target.is_dir():
+        return False
+    shutil.rmtree(target, ignore_errors=True)
+    return True
+
+
 def restore_workspace_tree(
     root: Path,
     tree_sha: str,
     snapshot_kind: str,
     fallback_dir: Path,
 ) -> dict[str, Any]:
-    """Restore *root* to a captured checkpoint without touching user git history."""
+    """Restore *root* to a captured checkpoint without touching user git history or .gitignore files."""
     ws_root = Path(root).expanduser().resolve()
     removed = 0
 
@@ -133,27 +170,33 @@ def restore_workspace_tree(
             raise ValueError("Cannot restore git_tree checkpoint outside a git repository")
 
         ls_proc = subprocess.run(
-            ["git", "ls-tree", "-r", "--name-only", tree_sha],
+            ["git", "ls-tree", "-r", "-z", "--name-only", tree_sha],
             cwd=str(ws_root),
             capture_output=True,
-            text=True,
-            errors="replace",
             timeout=15.0,
             check=False,
         )
         if ls_proc.returncode != 0:
-            raise ValueError(
-                (ls_proc.stderr or ls_proc.stdout or "git ls-tree failed").strip()
-            )
+            err_msg = (
+                ls_proc.stderr.decode("utf-8", errors="replace")
+                or ls_proc.stdout.decode("utf-8", errors="replace")
+                or "git ls-tree failed"
+            ).strip()
+            raise ValueError(err_msg)
         expected_files = {
-            ln.strip() for ln in ls_proc.stdout.splitlines() if ln.strip()
+            raw.decode("utf-8", errors="surrogateescape")
+            for raw in ls_proc.stdout.split(b"\x00")
+            if raw
         }
 
-        # Remove files created after checkpoint (never touching protected/ignored dirs)
-        current_files = _list_workspace_non_protected(ws_root)
+        # Remove only tracked/non-ignored files created after the checkpoint so
+        # gitignored files (e.g. .env, local credentials, caches) are preserved.
+        current_files = _list_git_non_ignored_files(ws_root)
+        if current_files is None:
+            current_files = _list_workspace_non_protected(ws_root)
         for rel in sorted(current_files - expected_files, reverse=True):
             victim = ws_root / rel
-            if victim.is_file():
+            if victim.is_file() or victim.is_symlink():
                 try:
                     victim.unlink()
                     removed += 1
@@ -212,4 +255,8 @@ def restore_workspace_tree(
     raise ValueError(f"Unsupported snapshot kind: {snapshot_kind!r}")
 
 
-__all__ = ["capture_workspace_tree", "restore_workspace_tree"]
+__all__ = [
+    "capture_workspace_tree",
+    "cleanup_checkpoint_fallback",
+    "restore_workspace_tree",
+]

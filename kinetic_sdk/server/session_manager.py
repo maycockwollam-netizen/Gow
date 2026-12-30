@@ -40,6 +40,7 @@ from kinetic_sdk.security import (
 )
 from kinetic_sdk.server.checkpoints import (
     capture_workspace_tree,
+    cleanup_checkpoint_fallback,
     restore_workspace_tree,
 )
 from kinetic_sdk.server.code_intel import (
@@ -49,7 +50,7 @@ from kinetic_sdk.server.code_intel import (
 )
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
-from kinetic_sdk.server.mcp_manager import MCPManager
+from kinetic_sdk.server.mcp_manager import MCPManager, validate_remote_http_url
 from kinetic_sdk.server.runtime_manager import RuntimeManager
 from kinetic_sdk.server.session_store import SqliteSessionStore
 from kinetic_sdk.server.settings_store import SettingsStore
@@ -103,7 +104,63 @@ _HIGH_RISK_SHELL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r">\s*/etc/", re.IGNORECASE), "Write to /etc/"),
     (re.compile(r":\(\)\s*\{"), "Potential fork bomb"),
 )
-_SENSITIVE_PATH_TOKENS = (".env", ".git/", "id_rsa", "authorized_keys", "/etc/")
+_SENSITIVE_PATH_TOKENS = (
+    ".env",
+    ".gow/",
+    ".gow",
+    ".git/",
+    ".kinetic/",
+    ".ssh/",
+    "id_rsa",
+    "authorized_keys",
+    "/etc/",
+)
+_PROTECTED_TOP_DIRS = frozenset({".gow", ".git", ".kinetic"})
+
+
+def _extract_patch_paths(patch_text: str) -> list[str]:
+    """Extract unique target file paths referenced in a unified diff patch."""
+    paths: list[str] = []
+    seen: set[str] = set()
+    for raw_line in (patch_text or "").splitlines():
+        cand = ""
+        if raw_line.startswith("+++ "):
+            cand = raw_line[4:].split("\t", 1)[0].strip()
+        elif raw_line.startswith("--- "):
+            cand = raw_line[4:].split("\t", 1)[0].strip()
+        if not cand or cand == "/dev/null":
+            continue
+        if cand.startswith(("a/", "b/")):
+            cand = cand[2:]
+        cand = cand.strip().strip('"')
+        if cand and cand not in seen:
+            seen.add(cand)
+            paths.append(cand)
+    return paths
+
+
+def _is_protected_workspace_path(raw_path: str) -> bool:
+    norm = (raw_path or "").strip().replace("\\", "/")
+    if not norm:
+        return False
+    parts = [p for p in Path(norm).parts if p not in ("", ".")]
+    if not parts:
+        return False
+    return parts[0] in _PROTECTED_TOP_DIRS or any(p in _PROTECTED_TOP_DIRS for p in parts)
+
+
+def _touches_protected_path(tool_name: str, tool_input: dict[str, Any]) -> str | None:
+    """Return offending path if an agent tool targets ``.gow``, ``.git``, or ``.kinetic``."""
+    if tool_name in ("file_editor", "write_file", "glob", "grep"):
+        for key in ("path", "file_path", "target_file", "directory", "pattern"):
+            val = str(tool_input.get(key) or "").strip()
+            if val and _is_protected_workspace_path(val):
+                return val
+    if tool_name == "apply_patch":
+        for p in _extract_patch_paths(str(tool_input.get("patch") or "")):
+            if _is_protected_workspace_path(p):
+                return p
+    return None
 
 
 def classify_tool_risk(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, str]:
@@ -191,6 +248,13 @@ class WebServerPermissionPolicy(PermissionPolicy):
             return PermissionDecision(
                 allowed=False,
                 reason=f"tool {tool_name!r} is not enabled in {self.mode!r} mode",
+            )
+
+        protected_hit = _touches_protected_path(tool_name, tool_input)
+        if protected_hit is not None:
+            return PermissionDecision(
+                allowed=False,
+                reason=f"access to protected path {protected_hit!r} (.gow/.git/.kinetic) is denied",
             )
 
         mcp_scope = self.mcp_tool_scopes.get(tool_name)
@@ -520,6 +584,7 @@ class SessionManager:
         self._memory: JsonFileMemory | None = None
         self._sessions: dict[str, SessionRecord] = {}
         self._active_runs: dict[str, ActiveRun] = {}
+        self._db_mtime_ns: int = 0
         self._load_sessions()
         if not self._sessions:
             self.create_session(title="Phiên mới")
@@ -531,14 +596,46 @@ class SessionManager:
         for item in self._session_store.load_all():
             rec = SessionRecord.from_persisted(item)
             self._sessions[rec.id] = rec
+        self._db_mtime_ns = self._session_store.db_mtime_ns()
+
+    def _sync_external_db_changes(self) -> None:
+        """Reload sessions modified externally (e.g. by ``gow`` CLI sharing ``sessions.db``)."""
+        cur_mtime = self._session_store.db_mtime_ns()
+        if cur_mtime == 0 or cur_mtime == self._db_mtime_ns:
+            return
+        rows = self._session_store.load_all()
+        with self._lock:
+            seen_ids: set[str] = set()
+            for item in rows:
+                sid = str(item.get("id") or "")
+                if not sid:
+                    continue
+                seen_ids.add(sid)
+                if sid in self._active_runs:
+                    continue
+                existing = self._sessions.get(sid)
+                incoming_upd = str(item.get("updatedAt") or "")
+                if existing is None or incoming_upd > existing.updated_at:
+                    self._sessions[sid] = SessionRecord.from_persisted(item)
+            for sid in list(self._sessions.keys()):
+                if sid not in seen_ids and sid not in self._active_runs:
+                    del self._sessions[sid]
+            self._db_mtime_ns = cur_mtime
 
     def _persist_session(self, rec: SessionRecord) -> None:
         self._session_store.upsert(rec.to_persisted())
+        self._db_mtime_ns = self._session_store.db_mtime_ns()
 
     def _persist_sessions(self) -> None:
         with self._lock:
             payload = [rec.to_persisted() for rec in self._sessions.values()]
         self._session_store.upsert_many(payload)
+        self._db_mtime_ns = self._session_store.db_mtime_ns()
+
+    def _cleanup_checkpoint_refs(self, refs: list[tuple[str, str]]) -> None:
+        cp_fallback = self._state_dir / "checkpoints"
+        for tree_sha, snap_kind in refs:
+            cleanup_checkpoint_fallback(cp_fallback, tree_sha, snap_kind)
 
     # --- persistent memory ---------------------------------------------
 
@@ -664,12 +761,14 @@ class SessionManager:
     # --- session CRUD --------------------------------------------------
 
     def list_sessions(self) -> list[dict[str, Any]]:
+        self._sync_external_db_changes()
         with self._lock:
             records = list(self._sessions.values())
         records.sort(key=lambda s: s.updated_at, reverse=True)
         return [r.to_dict() for r in records]
 
     def get_session(self, session_id: str) -> SessionRecord | None:
+        self._sync_external_db_changes()
         with self._lock:
             return self._sessions.get(session_id)
 
@@ -724,7 +823,9 @@ class SessionManager:
                 del self._sessions[session_id]
         if existed:
             self._session_store.delete(session_id)
-            self._session_store.delete_session_checkpoints(session_id)
+            deleted_refs = self._session_store.delete_session_checkpoints(session_id)
+            self._cleanup_checkpoint_refs(deleted_refs)
+            self._db_mtime_ns = self._session_store.db_mtime_ns()
         return existed
 
     # --- time-travel checkpoints (rewind / fork) -----------------------
@@ -804,7 +905,10 @@ class SessionManager:
         orig.diffs = get_git_diffs(active_root)
         orig.gate_status = "IDLE"
         orig.updated_at = _now_iso()
-        self._session_store.delete_checkpoints_after(session_id, int(cp["turnIndex"]))
+        deleted_refs = self._session_store.delete_checkpoints_after(
+            session_id, int(cp["turnIndex"])
+        )
+        self._cleanup_checkpoint_refs(deleted_refs)
         self._persist_session(orig)
         return {
             "mode": "rewind",
@@ -1193,6 +1297,12 @@ class SessionManager:
             model_override,
             settings_override=draft_settings if isinstance(draft_settings, dict) else None,
         )
+        if api_base:
+            url_err = validate_remote_http_url(
+                api_base, block_private_ips=self.config.block_private_urls
+            )
+            if url_err is not None:
+                return {"ok": False, "model": model, "error": f"Blocked baseUrl: {url_err}"}
         started = time.perf_counter()
         if self._llm_factory is not None:
             client = self._llm_factory(model, api_key, api_base)
@@ -1249,6 +1359,12 @@ class SessionManager:
         self, prompt: str, mode: str, model_override: str | None
     ) -> tuple[AsyncLLMClient | LLMClient, str, bool, str | None, str | None]:
         model, api_key, api_base = self.settings_store.resolve_llm_config(model_override)
+        if api_base:
+            url_err = validate_remote_http_url(
+                api_base, block_private_ips=self.config.block_private_urls
+            )
+            if url_err is not None:
+                raise ValueError(f"Blocked LLM baseUrl: {url_err}")
         if self._llm_factory is not None:
             return self._llm_factory(model, api_key, api_base), model, False, api_key, api_base
 
@@ -1305,6 +1421,8 @@ class SessionManager:
         extra_tools: list[Tool] | None = None,
         workspace_root: Path | None = None,
         docker_image: str | None = None,
+        docker_cpu: float | None = None,
+        docker_mem: str | None = None,
     ) -> tuple[list[Tool], set[str]]:
         ws = LocalWorkspace(workspace_root or self.config.workspace_root)
         secret_map = self.settings_store.get_secret_map()
@@ -1323,14 +1441,18 @@ class SessionManager:
             tools.append(MemoryTool(memory_provider))
         if mode == "build":
             tools.append(ApplyPatchTool(ws))
-            tools.append(
-                TerminalTool(
-                    ws.root_path,
-                    image=docker_image,
-                    timeout_seconds=self.config.terminal_timeout_seconds,
-                    env=runtime_env or None,
+            if self.config.allow_terminal:
+                tools.append(
+                    TerminalTool(
+                        ws.root_path,
+                        image=docker_image,
+                        timeout_seconds=self.config.terminal_timeout_seconds,
+                        env=runtime_env or None,
+                        cpu_limit=docker_cpu if docker_image else None,
+                        memory_limit=docker_mem if docker_image else None,
+                        pids_limit=256 if docker_image else None,
+                    )
                 )
-            )
 
         tools.append(WebFetchTool())
 
@@ -1561,6 +1683,11 @@ class SessionManager:
                     "conversation": pre_conv,
                 }
             )
+            pruned_refs = self._session_store.prune_session_checkpoints(
+                session_id, keep_latest=40
+            )
+            if pruned_refs:
+                self._cleanup_checkpoint_refs(pruned_refs)
             user_item["checkpointId"] = cp_id
         except Exception as exc:  # noqa: BLE001 - checkpoint is best-effort
             logger.warning("Failed to capture pre-turn checkpoint for %s: %s", session_id, exc)
@@ -1572,6 +1699,8 @@ class SessionManager:
             self._mcp_manager.load_tools_for_run,
             mcp_entries if isinstance(mcp_entries, list) else [],
             secret_map,
+            allow_stdio=self.config.allow_terminal,
+            block_private_urls=self.config.block_private_urls,
         )
         if mcp_reports:
             push("mcp.loaded", {"servers": mcp_reports})
@@ -1584,6 +1713,8 @@ class SessionManager:
             extra_tools=mcp_tools,
             workspace_root=active_ws_root,
             docker_image=rt_ctx.docker_image,
+            docker_cpu=rt_ctx.docker_cpu,
+            docker_mem=rt_ctx.docker_mem,
         )
         security_analyzer = str(settings.get("securityAnalyzer") or "llm_risk").strip().lower()
         perm_policy = WebServerPermissionPolicy(
@@ -1594,12 +1725,13 @@ class SessionManager:
             security_analyzer=security_analyzer,
         )
 
-        # Configure optional TestGateVerifier for build mode with live LLM
+        # Configure optional TestGateVerifier for build mode with live LLM (requires allow_terminal)
         main_loop = asyncio.get_running_loop()
         live_gate_holder: dict[str, Any] = {"item": None, "attempt": 0}
         verifier: TestGateVerifier | None = None
         if (
-            not is_demo
+            self.config.allow_terminal
+            and not is_demo
             and effective_mode == "build"
             and settings.get("criticEnabled")
             and str(settings.get("criticCommands") or "").strip()
@@ -1823,41 +1955,66 @@ class SessionManager:
                 diagnostics_list: list[dict[str, Any]] = []
                 if not is_err and tname in ("file_editor", "apply_patch", "write_file"):
                     tinput = item.get("input") or {}
-                    target_path = str(
-                        tinput.get("path")
-                        or tinput.get("file_path")
-                        or tinput.get("target_file")
-                        or ""
-                    ).strip()
-                    if target_path:
-                        diff_payload = get_file_diff(active_ws_root, target_path)
-                        if diff_payload is not None:
-                            item["diff"] = diff_payload["lines"]
-                            item["add"] = diff_payload["add"]
-                            item["del"] = diff_payload["del"]
+                    target_paths: list[str] = []
+                    if tname == "apply_patch":
+                        target_paths = _extract_patch_paths(str(tinput.get("patch") or ""))[:8]
+                    else:
+                        single_path = str(
+                            tinput.get("path")
+                            or tinput.get("file_path")
+                            or tinput.get("target_file")
+                            or ""
+                        ).strip()
+                        if single_path:
+                            target_paths = [single_path]
+
+                    agg_lines: list[str] = []
+                    agg_add = 0
+                    agg_del = 0
+                    diag_blocks: list[str] = []
+                    for tp in target_paths:
+                        fp_diff = get_file_diff(active_ws_root, tp)
+                        if fp_diff is not None:
+                            if len(target_paths) > 1:
+                                agg_lines.append(f"--- {tp} ---")
+                            agg_lines.extend(fp_diff["lines"])
+                            agg_add += int(fp_diff["add"])
+                            agg_del += int(fp_diff["del"])
                         if bool(settings.get("autoDiagnostics", True)):
                             try:
-                                diagnostics_list = run_file_diagnostics(
-                                    active_ws_root, target_path
-                                )
+                                file_diags = run_file_diagnostics(active_ws_root, tp)
                             except Exception:  # noqa: BLE001 - diagnostics best-effort
-                                diagnostics_list = []
-                            if diagnostics_list:
-                                item["diagnostics"] = diagnostics_list
-                                diag_msg = format_diagnostics_for_agent(
-                                    target_path, diagnostics_list
-                                )
-                                if diag_msg and res is not None:
-                                    base_out = (
-                                        res.output
-                                        if isinstance(res.output, str)
-                                        else str(res.output or "")
-                                    )
-                                    res.output = (
-                                        f"{base_out}\n\n{diag_msg}".strip()
-                                        if base_out
-                                        else diag_msg
-                                    )
+                                file_diags = []
+                            if file_diags:
+                                for d in file_diags:
+                                    diagnostics_list.append({"file": tp, **d})
+                                msg = format_diagnostics_for_agent(tp, file_diags)
+                                if msg:
+                                    diag_blocks.append(msg)
+
+                    if agg_lines:
+                        diff_payload = {
+                            "lines": agg_lines[:160],
+                            "add": agg_add,
+                            "del": agg_del,
+                        }
+                        item["diff"] = diff_payload["lines"]
+                        item["add"] = diff_payload["add"]
+                        item["del"] = diff_payload["del"]
+                    if diagnostics_list:
+                        item["diagnostics"] = diagnostics_list
+                        if diag_blocks and res is not None:
+                            combined_diag = "\n\n".join(diag_blocks)
+                            base_out = (
+                                res.output
+                                if isinstance(res.output, str)
+                                else str(res.output or "")
+                            )
+                            res.output = (
+                                f"{base_out}\n\n{combined_diag}".strip()
+                                if base_out
+                                else combined_diag
+                            )
                 ev_payload: dict[str, Any] = {
                     "id": item["id"],
                     "tool": tname,

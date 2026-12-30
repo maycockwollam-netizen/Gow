@@ -62,7 +62,9 @@ def _runtime_assets() -> list[tuple[Path, Path]]:
     """Return ``(source_path, dest_rel_path)`` pairs to copy into ``static/``."""
     pairs: list[tuple[Path, Path]] = [
         (UI_ROOT / "index.html", Path("index.html")),
+        (UI_ROOT / "styles/tokens.css", Path("styles/tokens.css")),
         (UI_ROOT / "styles/app.css", Path("styles/app.css")),
+        (UI_ROOT / "src/tailwind.config.js", Path("src/tailwind.config.js")),
         (OUT_FILE, Path("src/bundle.js")),
     ]
     vendor_dir = UI_ROOT / "vendor"

@@ -102,4 +102,12 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Web UI    : {config.static_dir or '(API-only mode)'}")
     print(f"Auth      : {'enabled' if config.auth_token else 'disabled (local)'}")
     print(f"Terminal  : {'enabled' if config.allow_terminal else 'disabled'}")
+    if config.host not in ("127.0.0.1", "localhost", "::1") and not config.auth_token:
+        import sys
+
+        print(
+            "WARNING: Gow is binding to a non-loopback address without --auth-token / GOW_AUTH_TOKEN. "
+            "Set GOW_AUTH_TOKEN before exposing this server on LAN or the internet!",
+            file=sys.stderr,
+        )
     run_server(config)

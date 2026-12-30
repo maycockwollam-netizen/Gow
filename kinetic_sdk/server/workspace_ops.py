@@ -142,12 +142,18 @@ def get_git_diffs(root: Path) -> list[dict[str, Any]]:
             proc = _run_git(root, ["diff"])
         if proc.returncode == 0 and proc.stdout.strip():
             for entry in parse_unified_diff(proc.stdout):
+                top = Path(entry["file"]).parts[0] if Path(entry["file"]).parts else ""
+                if top in (".git", ".gow", ".kinetic"):
+                    continue
                 st = status_map.get(entry["file"]) or {}
                 entry["staged"] = bool(st.get("staged", False))
                 diffs.append(entry)
 
         seen = {d["file"] for d in diffs}
         for rel, st in status_map.items():
+            top = Path(rel).parts[0] if Path(rel).parts else ""
+            if top in (".git", ".gow", ".kinetic"):
+                continue
             if not st.get("untracked") or rel in seen:
                 continue
             full = root / rel
@@ -184,6 +190,7 @@ def get_file_diff(
     try:
         workspace = LocalWorkspace(root)
         resolved = Path(workspace.resolve(rel_path))
+        _ensure_not_protected(root, resolved)
         norm_rel = resolved.relative_to(root.resolve()).as_posix()
     except (PathTraversalError, ValueError):
         return None
@@ -270,6 +277,7 @@ def read_workspace_file(root: Path, rel_path: str) -> dict[str, Any]:
     """Safely read a workspace-relative file via :class:`LocalWorkspace`."""
     workspace = LocalWorkspace(root)
     resolved = Path(workspace.resolve(rel_path))
+    _ensure_not_protected(root, resolved)
     if not resolved.exists():
         raise FileNotFoundError(f"File not found: {rel_path}")
     if not resolved.is_file():
@@ -324,8 +332,8 @@ def run_terminal_command(
 
 def _ensure_not_protected(root: Path, resolved: Path) -> None:
     rel_parts = resolved.relative_to(root.resolve()).parts
-    if rel_parts and rel_parts[0] in (".git", ".gow"):
-        raise PathTraversalError(f"Cannot modify protected directory: {rel_parts[0]}")
+    if rel_parts and rel_parts[0] in (".git", ".gow", ".kinetic"):
+        raise PathTraversalError(f"Access to protected directory is denied: {rel_parts[0]}")
 
 
 def write_workspace_file(

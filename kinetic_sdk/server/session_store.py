@@ -281,11 +281,30 @@ class SqliteSessionStore:
             "createdAt": str(row[8]),
         }
 
-    def delete_checkpoints_after(self, session_id: str, turn_index: int) -> None:
-        """Remove checkpoints created after *turn_index* during an in-place rewind."""
+    def db_mtime_ns(self) -> int:
+        """Return latest modification timestamp (ns) across DB and WAL files."""
+        latest = 0
+        for candidate in (self.db_path, Path(f"{self.db_path}-wal")):
+            try:
+                st = candidate.stat()
+                if st.st_mtime_ns > latest:
+                    latest = st.st_mtime_ns
+            except OSError:
+                pass
+        return latest
+
+    def delete_checkpoints_after(
+        self, session_id: str, turn_index: int
+    ) -> list[tuple[str, str]]:
+        """Remove checkpoints created at/after *turn_index* and return deleted ``(ref, kind)``."""
         with self._lock:
             conn = self._connect()
             try:
+                rows = conn.execute(
+                    "SELECT tree_sha, snapshot_kind FROM checkpoints "
+                    "WHERE session_id = ? AND turn_index >= ?",
+                    (session_id, int(turn_index)),
+                ).fetchall()
                 conn.execute(
                     "DELETE FROM checkpoints WHERE session_id = ? AND turn_index >= ?",
                     (session_id, int(turn_index)),
@@ -293,16 +312,53 @@ class SqliteSessionStore:
                 conn.commit()
             finally:
                 conn.close()
+        return [(str(r[0]), str(r[1])) for r in rows]
 
-    def delete_session_checkpoints(self, session_id: str) -> None:
-        """Remove all checkpoints belonging to *session_id*."""
+    def delete_session_checkpoints(self, session_id: str) -> list[tuple[str, str]]:
+        """Remove all checkpoints belonging to *session_id* and return deleted ``(ref, kind)``."""
         with self._lock:
             conn = self._connect()
             try:
+                rows = conn.execute(
+                    "SELECT tree_sha, snapshot_kind FROM checkpoints WHERE session_id = ?",
+                    (session_id,),
+                ).fetchall()
                 conn.execute("DELETE FROM checkpoints WHERE session_id = ?", (session_id,))
                 conn.commit()
             finally:
                 conn.close()
+        return [(str(r[0]), str(r[1])) for r in rows]
+
+    def prune_session_checkpoints(
+        self, session_id: str, *, keep_latest: int = 40
+    ) -> list[tuple[str, str]]:
+        """Delete oldest checkpoints beyond *keep_latest* and return pruned ``(ref, kind)``."""
+        if keep_latest < 1:
+            return []
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT id, tree_sha, snapshot_kind
+                    FROM checkpoints
+                    WHERE session_id = ?
+                    ORDER BY turn_index DESC, created_at DESC
+                    LIMIT -1 OFFSET ?
+                    """,
+                    (session_id, int(keep_latest)),
+                ).fetchall()
+                if rows:
+                    ids = [str(r[0]) for r in rows]
+                    placeholders = ",".join("?" for _ in ids)
+                    conn.execute(
+                        f"DELETE FROM checkpoints WHERE id IN ({placeholders})",
+                        ids,
+                    )
+                    conn.commit()
+            finally:
+                conn.close()
+        return [(str(r[1]), str(r[2])) for r in rows]
 
 
 __all__ = ["SqliteSessionStore"]

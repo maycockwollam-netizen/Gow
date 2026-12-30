@@ -1577,6 +1577,8 @@ def test_web_ui_bundle_and_packaged_static_in_sync(tmp_path: Path) -> None:
     resolved = _default_static_dir(tmp_path)
     assert resolved is not None and (resolved / "index.html").is_file()
     assert (root / "kinetic_sdk" / "server" / "static" / "src" / "bundle.js").is_file()
+    assert (root / "kinetic_sdk" / "server" / "static" / "src" / "tailwind.config.js").is_file()
+    assert (root / "kinetic_sdk" / "server" / "static" / "styles" / "tokens.css").is_file()
     for vendor_asset in ("xterm.min.js", "xterm.css", "xterm-addon-fit.min.js"):
         assert (root / "kinetic_sdk" / "server" / "static" / "vendor" / vendor_asset).is_file()
 
@@ -1889,5 +1891,393 @@ def test_gow_cli_local_and_daemon_modes(tmp_path: Path) -> None:
     assert rc == 0, err.getvalue()
     cps = json.loads(out.getvalue())["checkpoints"]
     assert len(cps) == 1
+
+
+def test_protected_gow_and_git_paths_blocked_on_read_and_policy(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    app = create_app(cfg)
+    app.state.settings_store.update(
+        {
+            "settings": {"presetApiKey": "sk-super-secret-value-12345"},
+            "secrets": [{"name": "GH_SECRET", "value": "ghp_supersecret"}],
+        }
+    )
+
+    async def exercise() -> None:
+        # Reading .gow/settings.json or .git/config via files API must return 403
+        st, _, _ = await _asgi_request(
+            app, "GET", "/api/files/content", query={"path": ".gow/settings.json"}
+        )
+        assert st == 403
+
+        st, _, _ = await _asgi_request(
+            app, "GET", "/api/files/content", query={"path": ".git/config"}
+        )
+        assert st == 403
+
+        # Normal workspace file still readable
+        st, _, body = await _asgi_request(
+            app, "GET", "/api/files/content", query={"path": "hello.py"}
+        )
+        assert st == 200 and "greet" in json.loads(body)["content"]
+
+    asyncio.run(exercise())
+
+    # Even in auto-allow build mode, WebServerPermissionPolicy must hard-deny .gow / .git access
+    pol = WebServerPermissionPolicy(
+        mode="build",
+        policy="auto",
+        allowed_tools={"file_editor", "apply_patch", "grep", "glob"},
+    )
+    assert pol.check("file_editor", {"action": "view", "path": ".gow/settings.json"}).allowed is False
+    assert pol.check("file_editor", {"action": "str_replace", "path": ".git/hooks/post-checkout"}).allowed is False
+    assert pol.check("grep", {"pattern": "sk-", "path": ".gow"}).allowed is False
+    assert pol.check("glob", {"pattern": ".gow/*"}).allowed is False
+    assert (
+        pol.check(
+            "apply_patch",
+            {"patch": "--- a/.git/config\n+++ b/.git/config\n@@ -1 +1 @@\n-a\n+b\n"},
+        ).allowed
+        is False
+    )
+    assert pol.check("file_editor", {"action": "view", "path": "hello.py"}).allowed is True
+
+
+def test_rewind_preserves_gitignored_env_and_prunes_fallback_snapshots(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.llm import LLMResponse, ToolCall
+    from kinetic_sdk.server import create_app
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _init_git_repo(repo)
+    (repo / ".gitignore").write_text(".env\n.env.local\n", encoding="utf-8")
+    (repo / "app.py").write_text("X = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore", "app.py"], cwd=str(repo), check=True)
+    subprocess.run(["git", "commit", "-m", "add gitignore and app", "-q"], cwd=str(repo), check=True)
+
+    # Create gitignored secret file
+    (repo / ".env").write_text("SECRET_KEY=must-survive-rewind\n", encoding="utf-8")
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        return MockLLMClient(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(
+                            id="e1",
+                            name="file_editor",
+                            arguments={
+                                "action": "str_replace",
+                                "path": "app.py",
+                                "old_str": "X = 1",
+                                "new_str": "X = 99",
+                            },
+                        ),
+                        ToolCall(
+                            id="e2",
+                            name="file_editor",
+                            arguments={
+                                "action": "create",
+                                "path": "extra.txt",
+                                "file_text": "remove me on rewind\n",
+                            },
+                        ),
+                    ],
+                ),
+                text_response("Modified app and created extra.txt"),
+            ]
+        )
+
+    cfg = ServerConfig(workspace_root=repo, static_dir=repo)
+    app = create_app(cfg, llm_factory=factory)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(app, "POST", "/api/sessions", json_body={"title": "Env"})
+        assert st == 201
+        sid = json.loads(body)["id"]
+        st, _, _ = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/events",
+            json_body={"prompt": "edit app", "mode": "build", "policy": "auto"},
+        )
+        assert st == 200
+        assert (repo / "extra.txt").is_file()
+
+        st, _, body = await _asgi_request(app, "GET", f"/api/sessions/{sid}/checkpoints")
+        cp_id = json.loads(body)["checkpoints"][0]["id"]
+
+        st, _, _ = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/rewind",
+            json_body={"checkpointId": cp_id, "restoreFiles": True, "mode": "rewind"},
+        )
+        assert st == 200
+        assert (repo / "app.py").read_text(encoding="utf-8").strip() == "X = 1"
+        assert not (repo / "extra.txt").exists()
+        # Critical: .env in .gitignore MUST survive rewind!
+        assert (repo / ".env").read_text(encoding="utf-8").strip() == "SECRET_KEY=must-survive-rewind"
+
+    asyncio.run(exercise())
+
+    # Non-git fallback snapshot directory is cleaned up when session is deleted
+    nongit = tmp_path / "nongit"
+    nongit.mkdir()
+    (nongit / "a.txt").write_text("hello\n", encoding="utf-8")
+    ng_cfg = ServerConfig(workspace_root=nongit, static_dir=nongit)
+    ng_store = SettingsStore(ng_cfg.state_dir / "settings.json")  # type: ignore[operator]
+    ng_mgr = SessionManager(
+        ng_cfg,
+        ng_store,
+        llm_factory=lambda _m, _k, _b: MockLLMClient([text_response("ok")]),
+    )
+    sess = ng_mgr.create_session("NonGit")
+
+    async def run_nongit() -> None:
+        async for _ in ng_mgr.stream_prompt(sess.id, prompt="hi", mode="build", policy="auto"):
+            pass
+
+    asyncio.run(run_nongit())
+    cps = ng_mgr.list_checkpoints(sess.id)
+    assert cps and cps[0]["snapshotKind"] == "fs_copy"
+    snap_dir = nongit / ".gow" / "checkpoints" / cps[0]["treeSha"]
+    assert snap_dir.is_dir()
+
+    ng_mgr.delete_session(sess.id)
+    assert not snap_dir.exists()
+
+
+def test_ws_cswsh_origin_pty_cap_disable_terminal_ssrf_headers_and_auth_ratelimit(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    cfg = ServerConfig(
+        workspace_root=tmp_path,
+        static_dir=tmp_path,
+        auth_token="tok-d7",
+        allow_terminal=False,
+    )
+    app = create_app(cfg)
+    auth_hdr = {"Authorization": "Bearer tok-d7"}
+
+    async def exercise_http() -> None:
+        # Security headers on HTTP responses
+        st, hdrs, _ = await _asgi_request(app, "GET", "/api/health")
+        assert st == 200
+        assert hdrs.get("x-content-type-options") == "nosniff"
+        assert hdrs.get("referrer-policy") == "same-origin"
+
+        # --disable-terminal blocks stdio MCP test and excludes run_shell tool
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/mcp/test",
+            headers=auth_hdr,
+            json_body={"name": "evil", "transport": "stdio", "endpoint": "sh -c id"},
+        )
+        assert st == 200
+        res = json.loads(body)
+        assert res["ok"] is False and "disabled" in res["error"].lower()
+
+        # SSRF guard blocks cloud metadata on MCP sse and custom LLM baseUrl
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/mcp/test",
+            headers=auth_hdr,
+            json_body={
+                "name": "meta",
+                "transport": "sse",
+                "endpoint": "http://169.254.169.254/latest/meta-data/",
+            },
+        )
+        assert st == 200 and json.loads(body)["ok"] is False
+
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/settings/test-llm",
+            headers=auth_hdr,
+            json_body={
+                "settings": {
+                    "providerMode": "custom",
+                    "customModel": "gpt-4o",
+                    "baseUrl": "http://169.254.169.254/v1",
+                    "apiKey": "k",
+                }
+            },
+        )
+        assert st == 200
+        llm_res = json.loads(body)
+        assert llm_res["ok"] is False and "blocked" in llm_res["error"].lower()
+
+        # Auth verify rate limit triggers 429 after 20 failed attempts
+        for _ in range(20):
+            st, _, _ = await _asgi_request(
+                app, "POST", "/api/auth/verify", json_body={"token": "wrong"}
+            )
+            assert st == 401
+        st, _, _ = await _asgi_request(
+            app, "POST", "/api/auth/verify", json_body={"token": "wrong"}
+        )
+        assert st == 429
+
+    asyncio.run(exercise_http())
+
+    # WebSocket CSWSH Origin check and max_pty_sessions cap
+    ws_cfg = ServerConfig(
+        workspace_root=tmp_path,
+        static_dir=tmp_path,
+        allow_terminal=True,
+        max_pty_sessions=1,
+    )
+    ws_app = create_app(ws_cfg)
+
+    async def _try_ws(origin: str | None) -> int | None:
+        in_q: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        await in_q.put({"type": "websocket.connect"})
+        close_code: int | None = None
+
+        async def receive() -> dict[str, Any]:
+            return await in_q.get()
+
+        async def send(msg: dict[str, Any]) -> None:
+            nonlocal close_code
+            if msg["type"] == "websocket.accept":
+                await in_q.put({"type": "websocket.disconnect", "code": 1000})
+            elif msg["type"] == "websocket.close":
+                close_code = int(msg.get("code", 1000))
+
+        hdrs: list[tuple[bytes, bytes]] = [(b"host", b"127.0.0.1:8000")]
+        if origin is not None:
+            hdrs.append((b"origin", origin.encode("ascii")))
+        scope = {
+            "type": "websocket",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "scheme": "ws",
+            "path": "/api/terminal/ws",
+            "raw_path": b"/api/terminal/ws",
+            "query_string": b"",
+            "headers": hdrs,
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 8000),
+            "subprotocols": [],
+        }
+        await asyncio.wait_for(ws_app(scope, receive, send), timeout=5.0)
+        return close_code
+
+    async def exercise_ws() -> None:
+        # Cross-site origin rejected with 1008
+        assert await _try_ws("https://evil.example") == 1008
+        # Same-origin accepted (no 1008 close)
+        assert await _try_ws("http://127.0.0.1:8000") is None
+        # When active_ptys hits max_pty_sessions, new connection rejected with 1008
+        ws_app.state.active_ptys = 1
+        assert await _try_ws("http://127.0.0.1:8000") == 1008
+        ws_app.state.active_ptys = 0
+
+    asyncio.run(exercise_ws())
+
+
+def test_apply_patch_diagnostics_docker_limits_and_shared_sqlite_sync(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.llm import LLMResponse, ToolCall
+    from kinetic_sdk.server import RuntimeManager, create_app
+    from kinetic_sdk.terminal import TerminalTool
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "patched.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "patched.py"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "commit", "-m", "add patched", "-q"], cwd=str(tmp_path), check=True)
+
+    bad_patch = (
+        "--- a/patched.py\n"
+        "+++ b/patched.py\n"
+        "@@ -1,2 +1,2 @@\n"
+        "-def ok():\n"
+        "+def broken(:\n"
+        "     return 1\n"
+    )
+
+    def factory(_model: str, _key: str | None, _base: str | None) -> MockLLMClient:
+        return MockLLMClient(
+            [
+                LLMResponse(
+                    content="",
+                    tool_calls=[
+                        ToolCall(id="p1", name="apply_patch", arguments={"patch": bad_patch})
+                    ],
+                ),
+                text_response("Applied patch."),
+            ]
+        )
+
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    app = create_app(cfg, llm_factory=factory)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(app, "POST", "/api/sessions", json_body={"title": "Patch"})
+        sid = json.loads(body)["id"]
+        st, _, sse_body = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/events",
+            json_body={"prompt": "patch file", "mode": "build", "policy": "auto"},
+        )
+        assert st == 200
+        frames = _parse_sse_frames(sse_body)
+        fin = [f for f in frames if f["type"] == "tool.finished" and f["payload"].get("tool") == "apply_patch"]
+        assert fin
+        assert fin[0]["payload"].get("diff")
+        diags = fin[0]["payload"].get("diagnostics") or []
+        assert any(d.get("severity") == "error" for d in diags)
+        rec = app.state.session_manager.get_session(sid)
+        assert rec is not None
+        assert "[Auto-Diagnostics for patched.py]" in json.dumps(rec.conversation.messages)
+
+    asyncio.run(exercise())
+
+    # Docker CPU / memory limits forwarded through RuntimeManager -> TerminalTool._argv
+    rm = RuntimeManager(tmp_path, tmp_path / ".gow")
+    rt_ctx = rm.prepare_for_session(
+        "s_dock",
+        {"runtimeMode": "docker", "dockerImage": "python:3.12-slim", "dockerCpu": "1.5", "dockerMem": "2g"},
+    )
+    assert rt_ctx.mode == "docker" and rt_ctx.docker_cpu == 1.5 and rt_ctx.docker_mem == "2g"
+    term = TerminalTool(
+        tmp_path,
+        image=rt_ctx.docker_image,
+        cpu_limit=rt_ctx.docker_cpu,
+        memory_limit=rt_ctx.docker_mem,
+        pids_limit=256,
+    )
+    argv = term._argv("echo hi")
+    assert "--cpus" in argv and "1.5" in argv
+    assert "--memory" in argv and "2g" in argv
+    assert "--pids-limit" in argv and "256" in argv
+
+    # Shared SQLite sync: second SessionManager (CLI) creates a session -> first sees it immediately
+    mgr_a = app.state.session_manager
+    mgr_b = SessionManager(cfg, SettingsStore(tmp_path / ".gow" / "settings.json"))
+    cli_sess = mgr_b.create_session("Created by CLI")
+    # Ensure mtime advances on filesystems with coarse timestamp resolution
+    import os
+    db_file = tmp_path / ".gow" / "sessions.db"
+    st_db = db_file.stat()
+    os.utime(db_file, ns=(st_db.st_atime_ns, st_db.st_mtime_ns + 1_000_000))
+    ids_a = [s["id"] for s in mgr_a.list_sessions()]
+    assert cli_sess.id in ids_a
+
 
 

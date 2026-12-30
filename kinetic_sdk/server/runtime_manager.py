@@ -51,6 +51,8 @@ class RuntimeContext:
     branch: str | None = None
     worktree_path: Path | None = None
     docker_image: str | None = None
+    docker_cpu: float | None = None
+    docker_mem: str | None = None
     note: str = ""
 
 
@@ -81,20 +83,42 @@ class RuntimeManager:
             image = str(settings.get("dockerImage") or DEFAULT_DOCKER_IMAGE).strip()
             if not image:
                 image = DEFAULT_DOCKER_IMAGE
+            raw_cpu = str(settings.get("dockerCpu") or "").strip()
+            cpu_limit: float | None = None
+            if raw_cpu:
+                try:
+                    parsed_cpu = float(raw_cpu)
+                    if parsed_cpu > 0:
+                        cpu_limit = parsed_cpu
+                except ValueError:
+                    cpu_limit = None
+            raw_mem = str(settings.get("dockerMem") or "").strip()
+            memory_limit: str | None = raw_mem or None
             try:
-                docker_run_wrapper(image, workdir="/workspace")
+                docker_run_wrapper(
+                    image,
+                    workdir="/workspace",
+                    cpu_limit=cpu_limit,
+                    memory_limit=memory_limit,
+                    pids_limit=256,
+                )
             except SandboxWrapperError as exc:
-                logger.warning("Invalid docker image %r: %s; falling back to local", image, exc)
+                logger.warning("Invalid docker config %r: %s; falling back to local", image, exc)
                 return RuntimeContext(
                     mode="local",
                     workspace_root=self.workspace_root,
-                    note=f"Invalid Docker image ({exc}); falling back to local",
+                    note=f"Invalid Docker config ({exc}); falling back to local",
                 )
+            limits_note = ""
+            if cpu_limit or memory_limit:
+                limits_note = f" (cpu={cpu_limit or 'default'}, mem={memory_limit or 'default'})"
             return RuntimeContext(
                 mode="docker",
                 workspace_root=self.workspace_root,
                 docker_image=image,
-                note=f"Docker sandbox image: {image}",
+                docker_cpu=cpu_limit,
+                docker_mem=memory_limit,
+                note=f"Docker sandbox image: {image}{limits_note}",
             )
 
         return RuntimeContext(mode="local", workspace_root=self.workspace_root)

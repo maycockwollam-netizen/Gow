@@ -67,7 +67,11 @@ class ServerConfig:
     allow_mock_fallback: bool = True
     terminal_timeout_seconds: float = 120.0
     approval_timeout_seconds: float = 300.0
+    max_pty_sessions: int = 8
+    pty_idle_timeout_seconds: float = 1800.0
+    block_private_urls: bool = False
     _explicit_state_dir: bool = field(default=False, init=False, repr=False)
+    _initial_workspace_root: Path = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.workspace_root = Path(self.workspace_root).expanduser().resolve()
@@ -75,6 +79,7 @@ class ServerConfig:
             raise ValueError(
                 f"workspace_root is not an existing directory: {self.workspace_root}"
             )
+        self._initial_workspace_root = self.workspace_root
         resolved_extra: list[Path] = []
         for raw in self.extra_workspaces:
             cand = Path(raw).expanduser().resolve()
@@ -99,11 +104,13 @@ class ServerConfig:
     def list_allowed_workspaces(self) -> list[Path]:
         """Return deduplicated list of allowed workspace directories."""
         allowed: list[Path] = [self.workspace_root]
+        if self._initial_workspace_root not in allowed:
+            allowed.append(self._initial_workspace_root)
         for extra in self.extra_workspaces:
             if extra not in allowed:
                 allowed.append(extra)
         if self.allow_workspace_switch:
-            parent = self.workspace_root.parent
+            parent = self._initial_workspace_root.parent
             if parent.is_dir():
                 scanned = 0
                 try:
