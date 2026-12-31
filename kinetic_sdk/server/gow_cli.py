@@ -857,6 +857,93 @@ def run_cli(
                 )
             return 0
 
+        if cmd == "pr":
+            from kinetic_sdk.server.github_pr import (
+                create_pull_request,
+                generate_pr_draft,
+                list_pull_requests,
+            )
+
+            sub = pos[1] if len(pos) > 1 else "draft"
+            if sub == "list":
+                pr_res = (
+                    client._request_json("GET", "/git/prs")
+                    if client
+                    else list_pull_requests(ws_path)
+                )
+            elif sub == "create":
+                draft_data = (
+                    client._request_json("POST", "/git/pr/draft", {})
+                    if client
+                    else generate_pr_draft(ws_path)
+                )
+                title = " ".join(pos[2:]).strip() or str(draft_data.get("title") or "")
+                body = str(draft_data.get("body") or "")
+                pr_res = (
+                    client._request_json(
+                        "POST",
+                        "/git/pr/create",
+                        {"title": title, "body": body, "draft": False, "push": True},
+                    )
+                    if client
+                    else create_pull_request(ws_path, title=title, body=body)
+                )
+            else:
+                pr_res = (
+                    client._request_json("POST", "/git/pr/draft", {})
+                    if client
+                    else generate_pr_draft(ws_path)
+                )
+            if ns.json:
+                out_stream.write(json.dumps(pr_res, ensure_ascii=False, indent=2) + "\n")
+            else:
+                if sub == "list":
+                    prs = pr_res.get("prs") or []
+                    if not prs:
+                        out_stream.write(pr_res.get("error") or "(no pull requests)\n")
+                    else:
+                        for pr in prs:
+                            out_stream.write(
+                                f"#{pr.get('number')} [{pr.get('state')}] {pr.get('title')} "
+                                f"({pr.get('headRefName')} -> {pr.get('baseRefName')})\n"
+                            )
+                elif sub == "create":
+                    if pr_res.get("ok"):
+                        out_stream.write(f"PR created: {pr_res.get('url') or pr_res.get('output')}\n")
+                    else:
+                        err_stream.write(f"PR creation failed: {pr_res.get('error')}\n")
+                        return 1
+                else:
+                    out_stream.write(
+                        f"Branch: {pr_res.get('branch')} -> {pr_res.get('baseBranch')} "
+                        f"(ahead: {pr_res.get('aheadCount')}, dirty: {pr_res.get('dirtyCount')})\n"
+                        f"Title: {pr_res.get('title')}\n\n{pr_res.get('body')}\n"
+                    )
+            return 0
+
+        if cmd == "lsp":
+            action = pos[1] if len(pos) > 1 else "status"
+            target_file = pos[2] if len(pos) > 2 else ""
+            sym = pos[3] if len(pos) > 3 else ""
+            if client is not None:
+                lsp_res = (
+                    client._request_json("GET", "/workspace/lsp/status")
+                    if action == "status"
+                    else client._request_json(
+                        "POST",
+                        "/workspace/lsp/query",
+                        {"action": action, "path": target_file, "symbol": sym},
+                    )
+                )
+            else:
+                lsp_res = (
+                    _get_mgr().lsp_status()
+                    if action == "status"
+                    else _get_mgr().lsp_query(action, target_file, symbol=sym)
+                )
+            out_stream.write(json.dumps(lsp_res, ensure_ascii=False, indent=2) + "\n")
+            return 0
+
         # Check piped stdin for one-shot headless execution
         piped_text = ""
         try:

@@ -38,6 +38,8 @@ DEFAULT_SETTINGS_BUNDLE: dict[str, Any] = {
         "persistentMemory": True,
         "repoMapEnabled": True,
         "autoDiagnostics": True,
+        "streamingEnabled": True,
+        "promptCaching": True,
         "condenserEnabled": True,
         "condenserKind": "llm_summarizing",
         "condenserMaxSize": 240,

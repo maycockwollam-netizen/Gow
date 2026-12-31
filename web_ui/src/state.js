@@ -133,6 +133,8 @@
           persistentMemory: true,
           repoMapEnabled: true,
           autoDiagnostics: true,
+          streamingEnabled: true,
+          promptCaching: true,
           condenserEnabled: true,
           condenserKind: 'llm_summarizing',
           condenserMaxSize: 240,

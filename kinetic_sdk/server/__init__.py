@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from kinetic_sdk.server.browser_tool import BrowserVerifyTool
 from kinetic_sdk.server.checkpoints import (
     capture_workspace_tree,
     restore_workspace_tree,
@@ -19,8 +20,16 @@ from kinetic_sdk.server.code_intel import (
     run_file_diagnostics,
 )
 from kinetic_sdk.server.config import ServerConfig
+from kinetic_sdk.server.github_pr import (
+    create_pull_request,
+    generate_pr_draft,
+    inspect_pr_readiness,
+    list_pull_requests,
+)
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
+from kinetic_sdk.server.lsp_client import LSPClient, LSPManager, LSPTool
 from kinetic_sdk.server.mcp_manager import MCPManager
+from kinetic_sdk.server.policy import extract_plan_steps
 from kinetic_sdk.server.pty_terminal import PtySession
 from kinetic_sdk.server.runtime_manager import RuntimeManager
 from kinetic_sdk.server.session_manager import (
@@ -68,8 +77,12 @@ def run_server(config: ServerConfig | None = None, **uvicorn_kwargs: Any) -> Non
 
 
 __all__ = [
+    "BrowserVerifyTool",
     "IntegrationNotifier",
     "LLMFactory",
+    "LSPClient",
+    "LSPManager",
+    "LSPTool",
     "MCPManager",
     "PtySession",
     "RuntimeManager",
@@ -82,6 +95,11 @@ __all__ = [
     "build_repo_map",
     "capture_workspace_tree",
     "create_app",
+    "create_pull_request",
+    "extract_plan_steps",
+    "generate_pr_draft",
+    "inspect_pr_readiness",
+    "list_pull_requests",
     "restore_workspace_tree",
     "run_file_diagnostics",
     "run_server",

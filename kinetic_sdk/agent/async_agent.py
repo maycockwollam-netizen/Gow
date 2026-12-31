@@ -61,7 +61,7 @@ from kinetic_sdk.agent.checkpoint import (
     save_pending_confirmation_checkpoint,
     trim_resolved_call,
 )
-from kinetic_sdk.agent.checkpoint_store import CheckpointRecord, CheckpointStore
+from kinetic_sdk.agent.checkpoint_store import CheckpointStore
 from kinetic_sdk.agent.classifier import TaskClassifier
 from kinetic_sdk.agent.common import AgentLoopCommon
 from kinetic_sdk.agent.config import (
@@ -106,8 +106,10 @@ from kinetic_sdk.agent.loop_steps import (
     drive_async,
     execute_tool_calls_parallel_step,
     execute_tool_calls_step,
+    record_usage_step,
     run_loop_step,
     tool_error_guidance_step,
+    write_task_checkpoint,
 )
 from kinetic_sdk.agent.memory_wiring import (
     clear_working_memory as _clear_working_memory_impl,
@@ -138,7 +140,6 @@ from kinetic_sdk.agent.stuck_detector import StuckDetector
 from kinetic_sdk.agent.task import (
     CompletionPolicy,
     ReplanningPolicy,
-    StepStatus,
     TaskPlan,
     TaskPlanner,
     TaskStatus,
@@ -1346,14 +1347,7 @@ class AsyncAgent(AgentLoopCommon):
 
     async def _record_usage(self, response: LLMResponse) -> None:
         """Fold one LLM turn's usage into the agent total + emit a delta."""
-        if self.run_budget is not None:
-            # Count the call even when the provider reports no usage, so a
-            # call-limited budget cannot be bypassed by a usage-silent client.
-            self.run_budget.record(response.usage)
-        if not response.usage:
-            return
-        self.usage.record(response.usage)
-        await self._emit("llm.usage", {"usage": dict(response.usage)})
+        await drive_async(record_usage_step(self, response), self._loop_handlers())
 
     async def _persist_state(self) -> None:
         """Save the conversation to the configured store, never fatally.
@@ -1386,43 +1380,8 @@ class AsyncAgent(AgentLoopCommon):
                 )
 
     def _maybe_write_task_checkpoint(self) -> None:
-        """Persist a durable checkpoint of the active task plan (fail-soft).
-
-        Mirrors the sync agent; pure in-memory construction + a synchronous
-        store write (SQLite/file), so it must not run in the worker thread.
-        """
-        if self.checkpoint_store is None or self.task_plan is None:
-            return
-        try:
-            completed = [
-                step.step_id
-                for step in self.task_plan.steps
-                if step.status is StepStatus.COMPLETED
-            ]
-            pending = [
-                step.step_id
-                for step in self.task_plan.steps
-                if step.status is not StepStatus.COMPLETED
-            ]
-            journal_seq = 0
-            if self.journal is not None:
-                entries = self.journal.entries()
-                journal_seq = entries[-1].sequence if entries else 0
-            record = CheckpointRecord.from_plan(
-                task_id=self.task_plan.task_id,
-                plan=self.task_plan.to_dict(),
-                plan_revision=self.task_plan.revision,
-                completed_steps=completed,
-                pending_steps=pending,
-                runtime_state=checkpoint_runtime_state(self),
-                session_id=self.session_id,
-                journal_sequence=journal_seq,
-            )
-            saved_id = self.checkpoint_store.save(record)
-            if self._journal_recorder is not None:
-                self._journal_recorder.checkpoint_created(saved_id, journal_seq)
-        except Exception as exc:  # noqa: BLE001 - durability is best-effort
-            logger.warning("Failed to write task checkpoint: %s", exc)
+        """Persist a durable checkpoint of the active task plan (fail-soft)."""
+        write_task_checkpoint(self)
 
     async def _execute_tool_calls(self, calls: list[ToolCall]) -> bool:
         """Execute each tool call in order and append results to the state."""

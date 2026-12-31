@@ -28,6 +28,11 @@ from pydantic import BaseModel, Field
 from kinetic_sdk import __version__
 from kinetic_sdk.server.code_intel import build_repo_map
 from kinetic_sdk.server.config import ServerConfig
+from kinetic_sdk.server.github_pr import (
+    create_pull_request,
+    generate_pr_draft,
+    list_pull_requests,
+)
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.mcp_manager import MCPManager
 from kinetic_sdk.server.pty_terminal import PtySession
@@ -70,6 +75,7 @@ class PromptEventRequest(BaseModel):
     policy: str | None = None
     files: list[str] = Field(default_factory=list)
     uploads: list[str] = Field(default_factory=list)
+    approvedPlan: dict[str, Any] | None = None
 
 
 class ApprovalRequest(BaseModel):
@@ -119,6 +125,27 @@ class GitCheckoutRequest(BaseModel):
 class GitPushRequest(BaseModel):
     remote: str = "origin"
     branch: str | None = None
+
+
+class GitPrDraftRequest(BaseModel):
+    base: str | None = None
+
+
+class GitPrCreateRequest(BaseModel):
+    title: str = Field(..., min_length=1)
+    body: str = ""
+    base: str | None = None
+    draft: bool = False
+    push: bool = True
+    runTests: bool = False
+
+
+class LspQueryRequest(BaseModel):
+    action: str = Field(..., min_length=1)
+    path: str = ""
+    line: int | None = None
+    character: int | None = None
+    symbol: str = ""
 
 
 class WorktreeMergeRequest(BaseModel):
@@ -680,6 +707,7 @@ def create_app(
                 policy=req.policy,
                 files=req.files,
                 uploads=req.uploads,
+                approved_plan=req.approvedPlan,
             ),
             media_type="text/event-stream",
             headers={
@@ -687,6 +715,77 @@ def create_app(
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
+        )
+
+    @app.get("/api/workspace/lsp/status", dependencies=auth_dep)
+    async def get_lsp_status() -> dict[str, Any]:
+        return await asyncio.to_thread(sessions.lsp_status)
+
+    @app.post("/api/workspace/lsp/query", dependencies=auth_dep)
+    async def post_lsp_query(req: LspQueryRequest) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                sessions.lsp_query,
+                req.action,
+                req.path,
+                line=req.line,
+                character=req.character,
+                symbol=req.symbol,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/artifacts/screenshots/{filename}", dependencies=auth_dep)
+    async def get_screenshot_artifact(filename: str) -> FileResponse:
+        path = sessions.get_screenshot_path(filename)
+        if path is None:
+            raise HTTPException(status_code=404, detail="Screenshot not found")
+        return FileResponse(path, media_type="image/png")
+
+    @app.get("/api/git/prs", dependencies=auth_dep)
+    async def get_git_prs(
+        state: str = Query(default="open"),
+        limit: int = Query(default=15, ge=1, le=50),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            list_pull_requests, cfg.workspace_root, state=state, limit=limit
+        )
+
+    @app.post("/api/git/pr/draft", dependencies=auth_dep)
+    async def post_git_pr_draft(req: GitPrDraftRequest) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            generate_pr_draft, cfg.workspace_root, base=req.base
+        )
+
+    @app.post("/api/git/pr/create", dependencies=auth_dep)
+    async def post_git_pr_create(req: GitPrCreateRequest) -> dict[str, Any]:
+        test_cmds: list[str] | None = None
+        if req.runTests:
+            if not cfg.allow_terminal:
+                raise HTTPException(
+                    status_code=403,
+                    detail="TestGate execution is disabled by --disable-terminal",
+                )
+            raw_cmds = str(
+                sessions.settings_store.get_raw().get("settings", {}).get("criticCommands") or ""
+            )
+            test_cmds = [
+                part.strip()
+                for line in raw_cmds.splitlines()
+                for part in line.split("&&")
+                if part.strip()
+            ] or None
+        return await asyncio.to_thread(
+            create_pull_request,
+            cfg.workspace_root,
+            title=req.title,
+            body=req.body,
+            base=req.base,
+            draft=req.draft,
+            push=req.push,
+            test_commands=test_cmds,
         )
 
     @app.post("/api/sessions/{session_id}/approvals/{approval_id}", dependencies=auth_dep)

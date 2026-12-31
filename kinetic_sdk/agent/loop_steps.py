@@ -21,10 +21,13 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Generator, Mapping, TypeVar
 
+from kinetic_sdk.agent.checkpoint import checkpoint_runtime_state
+from kinetic_sdk.agent.checkpoint_store import CheckpointRecord
 from kinetic_sdk.agent.effort import Effort, EffortContext
 from kinetic_sdk.agent.execution import enforce_parallel_thread_safety
 from kinetic_sdk.agent.orchestrator import budget_check
 from kinetic_sdk.agent.structured import DEFAULT_STRUCTURED_RETRIES, OUTPUT_SCHEMA_TOOL
+from kinetic_sdk.agent.task import StepStatus
 from kinetic_sdk.context import assemble_request, validate_state
 from kinetic_sdk.hooks import HookContext, HookPoint
 from kinetic_sdk.llm import LLMResponse, ToolCall
@@ -53,8 +56,10 @@ __all__ = [
     "drive_async",
     "execute_tool_calls_parallel_step",
     "execute_tool_calls_step",
+    "record_usage_step",
     "run_loop_step",
     "tool_error_guidance_step",
+    "write_task_checkpoint",
 ]
 
 ACCEPT = "accept"
@@ -635,3 +640,63 @@ def run_loop_step(
             {"reason": "max_iterations", "iterations": agent.max_iterations},
         )
     return final_text
+
+
+def record_usage_step(
+    agent: Any, response: LLMResponse
+) -> Generator[Effect, Any, None]:
+    """Fold one LLM turn's usage into budget + agent accumulator and emit a delta."""
+    if agent.run_budget is not None:
+        # Count the call even when the provider reports no usage, so a
+        # call-limited budget cannot be bypassed by a usage-silent client.
+        agent.run_budget.record(response.usage)
+    if not response.usage:
+        return
+    agent.usage.record(response.usage)
+    yield ("emit", "llm.usage", {"usage": dict(response.usage)})
+
+
+def write_task_checkpoint(agent: Any) -> tuple[str, dict[str, Any]] | None:
+    """Persist a durable checkpoint of the active task plan (fail-soft).
+
+    Returns an optional ``(event_name, payload)`` failure notification for callers
+    that emit telemetry on checkpoint write errors.
+    """
+    if agent.checkpoint_store is None or agent.task_plan is None:
+        return None
+    try:
+        completed = [
+            step.step_id
+            for step in agent.task_plan.steps
+            if step.status is StepStatus.COMPLETED
+        ]
+        pending = [
+            step.step_id
+            for step in agent.task_plan.steps
+            if step.status is not StepStatus.COMPLETED
+        ]
+        journal_seq = 0
+        if agent.journal is not None:
+            entries = agent.journal.entries()
+            journal_seq = entries[-1].sequence if entries else 0
+        record = CheckpointRecord.from_plan(
+            task_id=agent.task_plan.task_id,
+            plan=agent.task_plan.to_dict(),
+            plan_revision=agent.task_plan.revision,
+            completed_steps=completed,
+            pending_steps=pending,
+            runtime_state=checkpoint_runtime_state(agent),
+            session_id=agent.session_id,
+            journal_sequence=journal_seq,
+        )
+        saved_id = agent.checkpoint_store.save(record)
+        if agent._journal_recorder is not None:
+            agent._journal_recorder.checkpoint_created(saved_id, journal_seq)
+        return None
+    except Exception as exc:  # noqa: BLE001 - durability is best-effort
+        logger.warning("Failed to write task checkpoint: %s", exc)
+        return (
+            "agent.checkpoint_failed",
+            {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
+        )
+

@@ -1107,8 +1107,12 @@
       "redact_value"
     ],
     "server": [
+      "BrowserVerifyTool",
       "IntegrationNotifier",
       "LLMFactory",
+      "LSPClient",
+      "LSPManager",
+      "LSPTool",
       "MCPManager",
       "PtySession",
       "RuntimeManager",
@@ -1121,6 +1125,11 @@
       "build_repo_map",
       "capture_workspace_tree",
       "create_app",
+      "create_pull_request",
+      "extract_plan_steps",
+      "generate_pr_draft",
+      "inspect_pr_readiness",
+      "list_pull_requests",
       "restore_workspace_tree",
       "run_file_diagnostics",
       "run_server"

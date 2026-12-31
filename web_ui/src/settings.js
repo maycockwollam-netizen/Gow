@@ -354,6 +354,20 @@
                 </div>
                 <input type="checkbox" data-sfield="autoDiagnostics" ${d.autoDiagnostics !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
               </div>
+              <div class="flex items-center justify-between gap-2 border-t border-line pt-3">
+                <div>
+                  <div class="font-medium text-ink">Token Streaming (SSE)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Hiển thị câu trả lời từng chữ theo thời gian thực ngay khi model đang sinh.</div>
+                </div>
+                <input type="checkbox" data-sfield="streamingEnabled" ${d.streamingEnabled !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+              </div>
+              <div class="flex items-center justify-between gap-2 border-t border-line pt-3">
+                <div>
+                  <div class="font-medium text-ink">Prompt Caching</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Tự động chèn cache breakpoint cho system prompt &amp; ngữ cảnh dài (tiết kiệm 50–80% chi phí token).</div>
+                </div>
+                <input type="checkbox" data-sfield="promptCaching" ${d.promptCaching !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+              </div>
             </div>
             <div class="rounded-xl border border-line bg-panel p-3.5 space-y-2.5">
               <div class="flex items-center justify-between gap-2">

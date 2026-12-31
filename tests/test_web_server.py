@@ -2551,3 +2551,414 @@ def test_redact_new_tokens_remote_workspace_guards_and_memory_perms(tmp_path: Pa
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_prompt_caching_async_client_and_cache_usage_accounting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from kinetic_sdk.llm import AsyncLiteLLMClient, LiteLLMClient, LLMResponse
+
+    # Avoid importing real litellm dependency inside unit test
+    monkeypatch.setattr(LiteLLMClient, "_import_litellm", staticmethod(lambda: SimpleNamespace()))
+
+    client_cached = AsyncLiteLLMClient(
+        model="anthropic/claude-3-7-sonnet", api_key="k", prompt_cache=True
+    )
+    req_on = client_cached._build_request(
+        [{"role": "user", "content": "hello"}], tools=None, system="sys prompt"
+    )
+    assert req_on["messages"][0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+    assert req_on["messages"][1]["content"][0]["cache_control"] == {"type": "ephemeral"}
+
+    client_off = AsyncLiteLLMClient(
+        model="anthropic/claude-3-7-sonnet", api_key="k", prompt_cache=False
+    )
+    req_off = client_off._build_request(
+        [{"role": "user", "content": "hello"}], tools=None, system="sys prompt"
+    )
+    assert req_off["messages"][0]["content"] == "sys prompt"
+
+    # Anthropic + OpenAI prompt cache usage parsing
+    raw_anth = SimpleNamespace(
+        usage=SimpleNamespace(
+            prompt_tokens=100,
+            completion_tokens=20,
+            cache_read_input_tokens=80,
+            cache_creation_input_tokens=15,
+        )
+    )
+    parsed_anth = LiteLLMClient._parse_usage(raw_anth)
+    assert parsed_anth["cache_read_tokens"] == 80
+    assert parsed_anth["cache_write_tokens"] == 15
+
+    raw_oai = SimpleNamespace(
+        usage=SimpleNamespace(
+            prompt_tokens=200,
+            completion_tokens=30,
+            prompt_tokens_details={"cached_tokens": 150},
+        )
+    )
+    parsed_oai = LiteLLMClient._parse_usage(raw_oai)
+    assert parsed_oai["cache_read_tokens"] == 150
+
+    # SessionManager surfaces nested llm.usage + cacheReadTokens in SSE and SessionRecord
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path)
+    store = SettingsStore(tmp_path / ".gow" / "settings.json")
+    mgr = SessionManager(
+        cfg,
+        store,
+        llm_factory=lambda _m, _k, _b: MockLLMClient(
+            [
+                LLMResponse(
+                    content="Streamed answer with cache",
+                    usage={
+                        "input_tokens": 120,
+                        "output_tokens": 40,
+                        "cache_read_tokens": 90,
+                        "cache_write_tokens": 10,
+                    },
+                )
+            ]
+        ),
+    )
+    sess = mgr.create_session("CacheTest")
+    frames: list[dict[str, Any]] = []
+
+    async def run_turn() -> None:
+        async for raw_frame in mgr.stream_prompt(sess.id, prompt="hi", mode="build", policy="auto"):
+            for line in raw_frame.splitlines():
+                if line.startswith("data:"):
+                    frames.append(json.loads(line[5:].strip()))
+
+    asyncio.run(run_turn())
+    usage_frames = [f for f in frames if f["type"] == "llm.usage"]
+    assert usage_frames and usage_frames[0]["payload"]["cacheReadTokens"] == 90
+    done_frames = [f for f in frames if f["type"] == "agent.done"]
+    assert done_frames and done_frames[0]["payload"]["tokens"] == 160
+    assert done_frames[0]["payload"]["cacheReadTokens"] == 90
+    assert sess.to_dict()["cacheReadTokens"] == 90
+
+
+def test_interactive_plan_mode_propose_edit_and_execute(tmp_path: Path) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+
+    _init_git_repo(tmp_path)
+    seen_prompts: list[str] = []
+
+    class _CapturingMock(MockLLMClient):
+        def chat(self, messages: Any, tools: Any = None, system: Any = None, **kwargs: Any) -> Any:
+            if messages:
+                seen_prompts.append(str(messages[-1].get("content") or ""))
+            return super().chat(messages, tools=tools, system=system, **kwargs)
+
+        def chat_stream(
+            self, messages: Any, tools: Any = None, system: Any = None, **kwargs: Any
+        ) -> Any:
+            if messages:
+                seen_prompts.append(str(messages[-1].get("content") or ""))
+            return super().chat_stream(messages, tools=tools, system=system, **kwargs)
+
+    turn_counter = [0]
+
+    def factory(_m: str, _k: str | None, _b: str | None) -> MockLLMClient:
+        turn_counter[0] += 1
+        if turn_counter[0] == 1:
+            return _CapturingMock(
+                [
+                    text_response(
+                        "Kế hoạch đề xuất:\n\n"
+                        "1. Tạo module auth.py\n"
+                        "2. Thêm unit test cho auth\n"
+                        "3. Cập nhật tài liệu README"
+                    )
+                ]
+            )
+        return _CapturingMock([text_response("Đã thực thi các bước đã duyệt.")])
+
+    app = create_app(ServerConfig(workspace_root=tmp_path, static_dir=tmp_path), llm_factory=factory)
+
+    async def exercise() -> None:
+        st, _, body = await _asgi_request(app, "POST", "/api/sessions", json_body={"title": "Plan"})
+        assert st == 201
+        sid = json.loads(body)["id"]
+
+        # Step 1: Plan mode proposes an editable plan_card
+        st, _, sse1 = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/events",
+            json_body={"prompt": "Thiết kế auth", "mode": "plan", "policy": "auto"},
+        )
+        assert st == 200
+        frames1 = _parse_sse_frames(sse1)
+        proposed = [f for f in frames1 if f["type"] == "plan.proposed"]
+        assert proposed
+        card = proposed[0]["payload"]["item"]
+        assert card["kind"] == "plan_card" and card["status"] == "draft"
+        assert len(card["steps"]) == 3
+
+        # Step 2: User unchecks step 3, edits step 1, and clicks Execute Plan
+        edited_steps = [
+            {**card["steps"][0], "label": "Tạo module auth_v2.py", "checked": True},
+            {**card["steps"][1], "checked": True},
+            {**card["steps"][2], "checked": False},
+        ]
+        st, _, sse2 = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/events",
+            json_body={
+                "prompt": "Thực thi kế hoạch",
+                "mode": "plan",
+                "policy": "auto",
+                "approvedPlan": {"id": card["id"], "title": card["title"], "steps": edited_steps},
+            },
+        )
+        assert st == 200
+        frames2 = _parse_sse_frames(sse2)
+        assert any(f["type"] == "plan.completed" and f["payload"]["id"] == card["id"] for f in frames2)
+
+        st, _, s_body = await _asgi_request(app, "GET", f"/api/sessions/{sid}")
+        sess_data = json.loads(s_body)
+        plan_cards = [it for it in sess_data["items"] if it.get("kind") == "plan_card"]
+        assert plan_cards and plan_cards[0]["status"] == "completed"
+        user_texts = [str(it.get("text") or "") for it in sess_data["items"] if it.get("kind") == "user"]
+        assert any("Tạo module auth_v2.py" in t and "README" not in t for t in user_texts)
+        assert any("Tạo module auth_v2.py" in p and "README" not in p for p in seen_prompts)
+
+    asyncio.run(exercise())
+
+
+def test_lsp_client_real_jsonrpc_stdio_and_ast_fallback_endpoints(tmp_path: Path) -> None:
+    import sys
+
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import LSPManager, LSPTool, create_app
+
+    (tmp_path / "sample.py").write_text(
+        "def compute_total(x: int) -> int:\n    return x + 1\n\nval = compute_total(5)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / ".gow").mkdir()
+    (tmp_path / ".gow" / "settings.json").write_text("{}", encoding="utf-8")
+
+    # 1. Real JSON-RPC 2.0 Content-Length framed stdio mock LSP server
+    mock_lsp_server = (
+        "import json, sys\n"
+        "def read_msg():\n"
+        "    cl = 0\n"
+        "    while True:\n"
+        "        line = sys.stdin.buffer.readline()\n"
+        "        if not line: return None\n"
+        "        s = line.strip()\n"
+        "        if not s: break\n"
+        "        if s.lower().startswith(b'content-length:'): cl = int(s.split(b':',1)[1])\n"
+        "    return json.loads(sys.stdin.buffer.read(cl).decode('utf-8'))\n"
+        "def send(obj):\n"
+        "    b = json.dumps(obj).encode('utf-8')\n"
+        "    sys.stdout.buffer.write(f'Content-Length: {len(b)}\\r\\n\\r\\n'.encode('ascii') + b)\n"
+        "    sys.stdout.buffer.flush()\n"
+        "while True:\n"
+        "    m = read_msg()\n"
+        "    if m is None or m.get('method') == 'exit': break\n"
+        "    mid = m.get('id')\n"
+        "    if mid is None: continue\n"
+        "    meth = m.get('method')\n"
+        "    if meth == 'initialize':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'capabilities':{}}})\n"
+        "    elif meth == 'textDocument/hover':\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':{'contents':{'kind':'plaintext','value':'def compute_total(x: int) -> int'}}})\n"
+        "    elif meth == 'textDocument/definition':\n"
+        "        uri = m['params']['textDocument']['uri']\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':[{'uri':uri,'range':{'start':{'line':0,'character':4},'end':{'line':0,'character':17}}}]})\n"
+        "    else:\n"
+        "        send({'jsonrpc':'2.0','id':mid,'result':[]})\n"
+    )
+    mgr = LSPManager(
+        tmp_path,
+        server_commands={"python": [sys.executable, "-c", mock_lsp_server]},
+        allow_spawn=True,
+    )
+    try:
+        lsp_tool = LSPTool(mgr)
+        hover_res = lsp_tool.execute(action="hover", path="sample.py", line=4, character=8)
+        assert not hover_res.is_error
+        hover_data = json.loads(hover_res.output or "{}")
+        assert hover_data["engine"] == "lsp"
+        assert "compute_total(x: int)" in hover_data["hover"]
+
+        def_res = lsp_tool.execute(action="definition", path="sample.py", line=4, character=8)
+        assert not def_res.is_error
+        def_data = json.loads(def_res.output or "{}")
+        assert def_data["engine"] == "lsp"
+        assert def_data["locations"][0]["file"] == "sample.py"
+        assert def_data["locations"][0]["line"] == 1
+    finally:
+        mgr.close_all()
+
+    # 2. FastAPI endpoints + AST fallback when allow_terminal=False
+    cfg = ServerConfig(workspace_root=tmp_path, static_dir=tmp_path, allow_terminal=False)
+    app = create_app(cfg)
+
+    async def exercise_api() -> None:
+        st, _, body = await _asgi_request(app, "GET", "/api/workspace/lsp/status")
+        assert st == 200 and json.loads(body)["fallbackMode"] == "ast_regex"
+
+        st, _, body = await _asgi_request(
+            app, "POST", "/api/workspace/lsp/query", json_body={"action": "symbols", "path": "sample.py"}
+        )
+        assert st == 200
+        syms = json.loads(body)["symbols"]
+        assert any(s["name"] == "compute_total" for s in syms)
+
+        st, _, body = await _asgi_request(
+            app,
+            "POST",
+            "/api/workspace/lsp/query",
+            json_body={"action": "references", "path": "sample.py", "line": 1, "character": 6},
+        )
+        assert st == 200 and len(json.loads(body)["locations"]) >= 2
+
+        # Protected path denied
+        st, _, _ = await _asgi_request(
+            app,
+            "POST",
+            "/api/workspace/lsp/query",
+            json_body={"action": "symbols", "path": ".gow/settings.json"},
+        )
+        assert st == 400
+
+    asyncio.run(exercise_api())
+
+
+def test_browser_verify_tool_http_inspector_ssrf_and_screenshot_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import http.server
+    import threading
+
+    pytest.importorskip("fastapi")
+    import kinetic_sdk.server.browser_tool as bt_mod
+    from kinetic_sdk.server import BrowserVerifyTool, create_app
+
+    class _SampleAppHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            html = b"<html><head><title>Gow Preview</title></head><body><h1>Welcome Gow</h1><p>Status OK</p></body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+
+        def log_message(self, format: str, *args: object) -> None:
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SampleAppHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        monkeypatch.setattr(bt_mod, "_playwright_available", lambda: False)
+        tool = BrowserVerifyTool(tmp_path / ".gow" / "screenshots", allow_localhost=True)
+        res = tool.execute(url=f"http://127.0.0.1:{port}/")
+        assert not res.is_error
+        data = json.loads(res.output or "{}")
+        assert data["ok"] is True and data["status"] == 200
+        assert data["title"] == "Gow Preview"
+        assert "Welcome Gow" in data["headings"]
+
+        # SSRF guards
+        for bad_url in ("http://169.254.169.254/latest/meta-data/", "file:///etc/passwd"):
+            blocked = tool.execute(url=bad_url)
+            assert blocked.is_error is True
+            assert "blocked" in (blocked.error or "").lower()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Screenshot artifact endpoint serves PNG and rejects traversal
+    shots_dir = tmp_path / ".gow" / "screenshots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    png_bytes = b"\x89PNG\r\n\x1a\nfake"
+    (shots_dir / "shot_demo.png").write_bytes(png_bytes)
+
+    app = create_app(ServerConfig(workspace_root=tmp_path, static_dir=tmp_path))
+
+    async def exercise_art() -> None:
+        st, _, raw = await _asgi_request(app, "GET", "/api/artifacts/screenshots/shot_demo.png")
+        assert st == 200 and raw == png_bytes
+        st, _, _ = await _asgi_request(app, "GET", "/api/artifacts/screenshots/..%2Fsettings.json")
+        assert st == 404
+
+    asyncio.run(exercise_art())
+
+
+def test_github_pr_workflow_draft_create_testgate_and_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+
+    pytest.importorskip("fastapi")
+    import kinetic_sdk.server.github_pr as pr_mod
+    from kinetic_sdk.server import create_app, create_pull_request
+    from kinetic_sdk.server.gow_cli import run_cli
+
+    _init_git_repo(tmp_path)
+    # Create a feature branch with 1 commit ahead of main/master
+    subprocess.run(["git", "checkout", "-b", "feat/demo-pr"], cwd=str(tmp_path), check=True)
+    (tmp_path / "feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+    subprocess.run(["git", "add", "feature.py"], cwd=str(tmp_path), check=True)
+    subprocess.run(["git", "commit", "-m", "feat: add demo feature", "-q"], cwd=str(tmp_path), check=True)
+
+    app = create_app(ServerConfig(workspace_root=tmp_path, static_dir=tmp_path))
+
+    async def exercise_api() -> None:
+        st, _, body = await _asgi_request(app, "POST", "/api/git/pr/draft", json_body={})
+        assert st == 200
+        draft = json.loads(body)
+        assert draft["branch"] == "feat/demo-pr"
+        assert draft["aheadCount"] == 1
+        assert draft["canCreatePr"] is True
+        assert "feat: add demo feature" in draft["title"]
+        assert "feature.py" in draft["changedFiles"]
+
+    asyncio.run(exercise_api())
+
+    # TestGate failure blocks PR creation before push/gh
+    fail_res = create_pull_request(
+        tmp_path,
+        title="Demo PR",
+        body="Body",
+        push=False,
+        test_commands=["python3 -c 'import sys; sys.exit(1)'"],
+    )
+    assert fail_res["ok"] is False and fail_res.get("gatePassed") is False
+
+    # Mocked git push + gh pr create succeeds
+    real_run = pr_mod._run_cmd
+
+    def _fake_cmd(argv: list[str], cwd: Path, *, timeout: float = 30.0) -> tuple[int, str, str]:
+        if argv[:2] == ["git", "push"]:
+            return 0, "pushed", ""
+        if argv[:3] == ["gh", "pr", "create"]:
+            return 0, "https://github.com/example/Gow/pull/99", ""
+        return real_run(argv, cwd, timeout=timeout)
+
+    monkeypatch.setattr(pr_mod, "_run_cmd", _fake_cmd)
+    monkeypatch.setattr(pr_mod.shutil, "which", lambda name: "/usr/bin/gh" if name == "gh" else None)
+    ok_res = create_pull_request(tmp_path, title="feat: demo", body="Details", push=True)
+    assert ok_res["ok"] is True
+    assert ok_res["url"] == "https://github.com/example/Gow/pull/99"
+
+    # CLI subcommands: gow pr draft --json and gow lsp status
+    out_pr = io.StringIO()
+    rc = run_cli(["-w", str(tmp_path), "--json", "pr", "draft"], stdin=io.StringIO(""), stdout=out_pr, stderr=io.StringIO())
+    assert rc == 0 and json.loads(out_pr.getvalue())["branch"] == "feat/demo-pr"
+
+    out_lsp = io.StringIO()
+    rc2 = run_cli(["-w", str(tmp_path), "lsp", "status"], stdin=io.StringIO(""), stdout=out_lsp, stderr=io.StringIO())
+    assert rc2 == 0 and json.loads(out_lsp.getvalue())["fallbackMode"] == "ast_regex"
+

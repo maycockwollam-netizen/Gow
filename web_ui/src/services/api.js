@@ -295,6 +295,28 @@ export function fetchCheckpoints(sessionId) {
   return requestJson(`/sessions/${encodeURIComponent(sessionId)}/checkpoints`);
 }
 
+export function fetchPrDraft(base = null) {
+  return requestJson('/git/pr/draft', {
+    method: 'POST',
+    body: JSON.stringify(base ? { base } : {}),
+  });
+}
+
+export function createPullRequestApi({ title, body = '', base = null, draft = false, push = true, runTests = false }) {
+  return requestJson('/git/pr/create', {
+    method: 'POST',
+    body: JSON.stringify({ title, body, base, draft, push, runTests }),
+  });
+}
+
+export function fetchGitPrs(state = 'open') {
+  return requestJson(`/git/prs?state=${encodeURIComponent(state)}`);
+}
+
+export function fetchLspStatus() {
+  return requestJson('/workspace/lsp/status');
+}
+
 export function rewindSession(sessionId, checkpointId, { restoreFiles = true, mode = 'rewind' } = {}) {
   return requestJson(`/sessions/${encodeURIComponent(sessionId)}/rewind`, {
     method: 'POST',
@@ -310,13 +332,16 @@ export async function sendPromptStream({
   policy,
   files = [],
   uploads = [],
+  approvedPlan = null,
   signal,
   onEvent,
 }) {
+  const payload = { prompt, mode, model, policy, files, uploads };
+  if (approvedPlan) payload.approvedPlan = approvedPlan;
   const res = await fetch(`${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}/events`, {
     method: 'POST',
     headers: buildAuthHeaders(),
-    body: JSON.stringify({ prompt, mode, model, policy, files, uploads }),
+    body: JSON.stringify(payload),
     signal,
   });
   if (!res.ok || !res.body) {

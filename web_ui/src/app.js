@@ -49,6 +49,8 @@ import {
   buildTerminalWsUrl,
   fetchRepoMap,
   fetchCheckpoints,
+  fetchPrDraft,
+  createPullRequestApi,
   rewindSession,
   sendPromptStream,
 } from './services/api.js';
@@ -152,6 +154,7 @@ import {
         const openById = new Map((localSess.items || []).map((it) => [it.id, it.open]));
         if (serverSess.title) localSess.title = serverSess.title;
         if (typeof serverSess.tokens === 'number') localSess.tokens = serverSess.tokens;
+        if (typeof serverSess.cacheReadTokens === 'number') localSess.cacheReadTokens = serverSess.cacheReadTokens;
         if (typeof serverSess.cost === 'number') localSess.cost = serverSess.cost;
         if (typeof serverSess.iterations === 'number') localSess.iterations = serverSess.iterations;
         if (typeof serverSess.maxIterations === 'number') localSess.maxIterations = serverSess.maxIterations;
@@ -188,7 +191,7 @@ import {
         }
       }
 
-      async function runBackendFlow(s, prompt, attached, uploadedItems = []) {
+      async function runBackendFlow(s, prompt, attached, uploadedItems = [], approvedPlan = null) {
         state.running = true;
         state.abortController = new AbortController();
         const displayFiles = [
@@ -229,6 +232,7 @@ import {
             policy: state.policy,
             files: attached,
             uploads: uploadIds,
+            approvedPlan,
             signal: state.abortController.signal,
             onEvent: (frame) => {
               if (!frame || !frame.type) return;
@@ -353,11 +357,27 @@ import {
                 if (!activeAssistant || (p.id && activeAssistant.id !== p.id)) {
                   activeAssistant = { id: aid, kind: 'assistant', text: '', streaming: true };
                   s.items.push(activeAssistant);
+                  renderAll();
                 }
                 activeAssistant.text += p.delta || '';
+                const el = document.querySelector(`[data-assistant-id="${activeAssistant.id}"]`);
+                if (el) {
+                  el.innerHTML = renderMarkdown(activeAssistant.text);
+                  const sc = $('scroll-area');
+                  if (sc) sc.scrollTop = sc.scrollHeight;
+                  return;
+                }
               } else if (evType === 'llm.usage') {
                 if (typeof p.tokens === 'number') s.tokens = p.tokens;
+                if (typeof p.cacheReadTokens === 'number') s.cacheReadTokens = p.cacheReadTokens;
                 if (typeof p.cost === 'number') s.cost = p.cost;
+              } else if (evType === 'plan.proposed' && p.item) {
+                if (!s.items.some((x) => x.id === p.item.id)) s.items.push(p.item);
+                if (Array.isArray(p.plan)) s.plan = p.plan;
+              } else if (evType === 'plan.completed') {
+                const pc = s.items.find((x) => x.kind === 'plan_card' && x.id === p.id);
+                if (pc) pc.status = 'completed';
+                if (Array.isArray(p.plan)) s.plan = p.plan;
               } else if (evType === 'agent.plan_created' && Array.isArray(p.plan)) {
                 s.plan = p.plan;
               } else if (evType === 'subagent.spawned' && p.id) {
@@ -392,6 +412,7 @@ import {
                 if (p.runtimeMode) s.runtimeMode = p.runtimeMode;
                 if (Object.prototype.hasOwnProperty.call(p, 'worktreeBranch')) s.worktreeBranch = p.worktreeBranch || null;
                 if (typeof p.tokens === 'number') s.tokens = p.tokens;
+                if (typeof p.cacheReadTokens === 'number') s.cacheReadTokens = p.cacheReadTokens;
                 if (typeof p.cost === 'number') s.cost = p.cost;
                 if (typeof p.iterations === 'number') s.iterations = p.iterations;
                 if (p.gateStatus) s.gateStatus = p.gateStatus;
@@ -830,7 +851,74 @@ import {
           return;
         }
         const cp = e.target.closest('.copy-code-btn');
-        if (cp) copyText(decodeURIComponent(cp.getAttribute('data-copy-code')), 'Đã copy code');
+        if (cp) { copyText(decodeURIComponent(cp.getAttribute('data-copy-code')), 'Đã copy code'); return; }
+
+        const pDel = e.target.closest('.plan-step-del');
+        if (pDel) {
+          const pid = pDel.getAttribute('data-plan-del');
+          const idx = Number(pDel.getAttribute('data-step-idx'));
+          const card = cur().items.find((x) => x.kind === 'plan_card' && x.id === pid);
+          if (card && Array.isArray(card.steps)) {
+            card.steps.splice(idx, 1);
+            renderTimeline();
+          }
+          return;
+        }
+        const pAdd = e.target.closest('.plan-step-add');
+        if (pAdd) {
+          const pid = pAdd.getAttribute('data-plan-add');
+          const card = cur().items.find((x) => x.kind === 'plan_card' && x.id === pid);
+          if (card && Array.isArray(card.steps)) {
+            card.steps.push({ id: uid('st'), label: 'Bước mới...', checked: true, status: 'todo' });
+            renderTimeline();
+          }
+          return;
+        }
+        const pExec = e.target.closest('.plan-execute-btn');
+        if (pExec) {
+          if (state.running) return;
+          const pid = pExec.getAttribute('data-plan-exec');
+          const active = cur();
+          const card = active.items.find((x) => x.kind === 'plan_card' && x.id === pid);
+          if (!card || !Array.isArray(card.steps)) return;
+          const selected = card.steps.filter((st) => st.checked !== false && String(st.label || '').trim());
+          if (!selected.length) { toast('Chọn ít nhất 1 bước để thực thi'); return; }
+          state.mode = 'build';
+          card.status = 'executing';
+          renderAll();
+          if (state.backendConnected) {
+            runBackendFlow(active, `Thực thi kế hoạch: ${card.title || ''}`.trim(), [], [], {
+              id: card.id,
+              title: card.title,
+              steps: card.steps,
+            });
+          } else {
+            toast('Cần kết nối backend để thực thi kế hoạch');
+          }
+        }
+      });
+
+      $('timeline').addEventListener('change', (e) => {
+        const chk = e.target.closest('.plan-step-chk');
+        if (!chk) return;
+        const pid = chk.getAttribute('data-plan-chk');
+        const idx = Number(chk.getAttribute('data-step-idx'));
+        const card = cur().items.find((x) => x.kind === 'plan_card' && x.id === pid);
+        if (card && card.steps && card.steps[idx]) {
+          card.steps[idx].checked = Boolean(chk.checked);
+          renderTimeline();
+        }
+      });
+
+      $('timeline').addEventListener('input', (e) => {
+        const inp = e.target.closest('.plan-step-input');
+        if (!inp) return;
+        const pid = inp.getAttribute('data-plan-input');
+        const idx = Number(inp.getAttribute('data-step-idx'));
+        const card = cur().items.find((x) => x.kind === 'plan_card' && x.id === pid);
+        if (card && card.steps && card.steps[idx]) {
+          card.steps[idx].label = inp.value;
+        }
       });
 
       // Terminal command runner (live PTY WebSocket or TerminalTool /api/terminal with offline fallback)
@@ -963,6 +1051,59 @@ import {
             toast(`Đã tạo và chuyển sang ${state.branch}`);
           } catch (err) {
             toast(`Lỗi tạo nhánh: ${err.message}`);
+          }
+          return;
+        }
+        const prBtn = e.target.closest('#git-pr-btn');
+        if (prBtn) {
+          if (!state.backendConnected) { toast('Cần kết nối backend để tạo PR'); return; }
+          prBtn.disabled = true;
+          try {
+            const draft = await fetchPrDraft();
+            state.prDraft = draft;
+            state.prDraftOpen = true;
+            renderWorkspacePanel();
+          } catch (err) {
+            toast(`Lỗi chuẩn bị PR: ${err.message}`);
+          } finally {
+            prBtn.disabled = false;
+          }
+          return;
+        }
+        if (e.target.closest('#git-pr-cancel')) {
+          state.prDraftOpen = false;
+          renderWorkspacePanel();
+          return;
+        }
+        const prSub = e.target.closest('#git-pr-submit');
+        if (prSub) {
+          if (!state.backendConnected) return;
+          const title = ($('git-pr-title')?.value || '').trim();
+          const body = $('git-pr-body')?.value || '';
+          const isDraft = Boolean($('git-pr-draft')?.checked);
+          const runTests = Boolean($('git-pr-tests')?.checked);
+          if (!title) { toast('Nhập tiêu đề PR trước nhé'); return; }
+          prSub.disabled = true;
+          try {
+            const res = await createPullRequestApi({
+              title,
+              body,
+              base: state.prDraft?.baseBranch || null,
+              draft: isDraft,
+              push: true,
+              runTests,
+            });
+            if (res && res.ok) {
+              state.prDraftOpen = false;
+              renderWorkspacePanel();
+              toast(res.url ? `Đã mở PR: ${res.url}` : 'Đã tạo Pull Request');
+            } else {
+              toast(`Tạo PR thất bại: ${res?.error || 'Unknown error'}`);
+            }
+          } catch (err) {
+            toast(`Lỗi tạo PR: ${err.message}`);
+          } finally {
+            prSub.disabled = false;
           }
           return;
         }

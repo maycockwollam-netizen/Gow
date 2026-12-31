@@ -72,6 +72,7 @@ class AsyncLiteLLMClient(AsyncLLMClient):
         max_retries: int = 2,
         retry_base_delay: float = 0.5,
         retry_max_delay: float = 8.0,
+        prompt_cache: bool = True,
     ) -> None:
         if timeout is not None and timeout <= 0:
             raise ValueError("timeout must be positive")
@@ -87,6 +88,7 @@ class AsyncLiteLLMClient(AsyncLLMClient):
         self.max_retries = max_retries
         self.retry_base_delay = retry_base_delay
         self.retry_max_delay = retry_max_delay
+        self.prompt_cache = prompt_cache
         self._litellm = LiteLLMClient._import_litellm()
 
     # --- public API ---------------------------------------------------
@@ -127,6 +129,9 @@ class AsyncLiteLLMClient(AsyncLLMClient):
         stop_reason: str | None = None
         usage: dict[str, int] = {}
         async for chunk in stream:
+            u = getattr(chunk, "usage", None)
+            if u is not None:
+                usage.update(LiteLLMClient._parse_usage(chunk))
             choice = None
             try:
                 choice = chunk.choices[0]
@@ -161,9 +166,6 @@ class AsyncLiteLLMClient(AsyncLLMClient):
             fr = getattr(choice, "finish_reason", None)
             if fr:
                 stop_reason = LiteLLMClient._map_stop_reason(fr)
-            u = getattr(chunk, "usage", None)
-            if u is not None:
-                usage.update(LiteLLMClient._parse_usage(chunk))
         tool_calls = [
             LiteLLMClient._tool_call_from_fragments(slot)
             for _, slot in sorted(tool_fragments.items())
@@ -206,7 +208,9 @@ class AsyncLiteLLMClient(AsyncLLMClient):
         if self.timeout is not None:
             request["timeout"] = self.timeout
         request.update(kwargs)
-        return request
+        return LiteLLMClient._apply_prompt_cache_for_model(
+            self.model, self.prompt_cache, request
+        )
 
     async def _acompletion_with_retry(self, request: dict[str, Any]) -> Any:
         """Call ``litellm.acompletion`` with retry + backoff on transient errors."""

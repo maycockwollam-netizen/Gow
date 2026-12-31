@@ -34,10 +34,9 @@ from kinetic_sdk.memory import JsonFileMemory, MemoryError, MemoryTool
 from kinetic_sdk.secret import DictSecretProvider, EnvSecretProvider, SecretRegistry
 from kinetic_sdk.security import (
     JSONLAuditLogger,
-    PermissionDecision,
-    PermissionPolicy,
     redact_secrets,
 )
+from kinetic_sdk.server.browser_tool import BrowserVerifyTool
 from kinetic_sdk.server.checkpoints import (
     capture_workspace_tree,
     cleanup_checkpoint_fallback,
@@ -50,7 +49,19 @@ from kinetic_sdk.server.code_intel import (
 )
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
+from kinetic_sdk.server.lsp_client import LSPManager, LSPTool
 from kinetic_sdk.server.mcp_manager import MCPManager, validate_remote_http_url
+from kinetic_sdk.server.policy import (
+    MUTATING_GIT_ACTIONS,
+    READ_ONLY_TOOLS,
+    WebServerPermissionPolicy,
+    _extract_patch_paths,
+    _is_protected_workspace_path,
+    _tool_verb_and_target,
+    _touches_protected_path,
+    classify_tool_risk,
+    extract_plan_steps,
+)
 from kinetic_sdk.server.runtime_manager import RuntimeManager
 from kinetic_sdk.server.session_store import SqliteSessionStore
 from kinetic_sdk.server.settings_store import SettingsStore
@@ -85,132 +96,26 @@ logger = logging.getLogger(__name__)
 
 LLMFactory = Callable[[str, str | None, str | None], AsyncLLMClient | LLMClient]
 
-READ_ONLY_TOOLS = frozenset({"file_editor", "glob", "grep", "git"})
-MUTATING_GIT_ACTIONS = frozenset({"add", "commit", "push", "pull", "checkout", "branch"})
 IMAGE_MEDIA_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 _UPLOAD_ID_RE = re.compile(r"^up_[0-9a-f]{8,32}$")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-_HIGH_RISK_SHELL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*f\b", re.IGNORECASE), "Recursive forced delete (rm -rf)"),
-    (re.compile(r"\bsudo\b", re.IGNORECASE), "Privilege escalation (sudo)"),
-    (re.compile(r"\bcurl\b[^|]*\|\s*(sh|bash)\b", re.IGNORECASE), "Piped remote script execution"),
-    (re.compile(r"\bwget\b[^|]*\|\s*(sh|bash)\b", re.IGNORECASE), "Piped remote script execution"),
-    (re.compile(r"\bchmod\s+777\b", re.IGNORECASE), "World-writable permission change"),
-    (re.compile(r"\bmkfs\b", re.IGNORECASE), "Filesystem format command"),
-    (re.compile(r"\bdd\s+if=", re.IGNORECASE), "Raw block device write"),
-    (re.compile(r"\bgit\s+push\b.*(--force|-f)\b", re.IGNORECASE), "Force push to git remote"),
-    (re.compile(r"\bgit\s+reset\s+--hard\b", re.IGNORECASE), "Destructive git reset --hard"),
-    (re.compile(r">\s*/etc/", re.IGNORECASE), "Write to /etc/"),
-    (re.compile(r":\(\)\s*\{"), "Potential fork bomb"),
-)
-_SENSITIVE_PATH_TOKENS = (
-    ".env",
-    ".gow/",
-    ".gow",
-    ".git/",
-    ".kinetic/",
-    ".ssh/",
-    "id_rsa",
-    "authorized_keys",
-    "/etc/",
-)
-_PROTECTED_TOP_DIRS = frozenset({".gow", ".git", ".kinetic"})
+_SCREENSHOT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+\.png$")
 
-
-def _extract_patch_paths(patch_text: str) -> list[str]:
-    """Extract unique target file paths referenced in a unified diff patch."""
-    paths: list[str] = []
-    seen: set[str] = set()
-    for raw_line in (patch_text or "").splitlines():
-        cand = ""
-        if raw_line.startswith("+++ "):
-            cand = raw_line[4:].split("\t", 1)[0].strip()
-        elif raw_line.startswith("--- "):
-            cand = raw_line[4:].split("\t", 1)[0].strip()
-        if not cand or cand == "/dev/null":
-            continue
-        if cand.startswith(("a/", "b/")):
-            cand = cand[2:]
-        cand = cand.strip().strip('"')
-        if cand and cand not in seen:
-            seen.add(cand)
-            paths.append(cand)
-    return paths
-
-
-def _is_protected_workspace_path(raw_path: str) -> bool:
-    norm = (raw_path or "").strip().replace("\\", "/")
-    if not norm:
-        return False
-    parts = [p for p in Path(norm).parts if p not in ("", ".")]
-    if not parts:
-        return False
-    return parts[0] in _PROTECTED_TOP_DIRS or any(p in _PROTECTED_TOP_DIRS for p in parts)
-
-
-def _touches_protected_path(tool_name: str, tool_input: dict[str, Any]) -> str | None:
-    """Return offending path if an agent tool targets ``.gow``, ``.git``, or ``.kinetic``."""
-    if tool_name in ("file_editor", "write_file", "glob", "grep"):
-        for key in ("path", "file_path", "target_file", "directory", "pattern", "glob"):
-            val = str(tool_input.get(key) or "").strip()
-            if val and _is_protected_workspace_path(val):
-                return val
-    if tool_name == "apply_patch":
-        for p in _extract_patch_paths(str(tool_input.get("patch") or "")):
-            if _is_protected_workspace_path(p):
-                return p
-    return None
-
-
-def classify_tool_risk(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, str]:
-    """Classify a tool invocation into ``(level, reason)`` where level is low/medium/high."""
-    if tool_name == "run_shell":
-        cmd = str(tool_input.get("command") or "")
-        for pat, desc in _HIGH_RISK_SHELL_PATTERNS:
-            if pat.search(cmd):
-                return "high", desc
-        return "medium", "Shell command execution"
-
-    if tool_name == "file_editor":
-        action = str(tool_input.get("action") or "view").lower()
-        path = str(tool_input.get("path") or "").lower()
-        if action == "view":
-            return "low", "Read-only file view"
-        if any(tok in path for tok in _SENSITIVE_PATH_TOKENS):
-            return "high", f"Editing sensitive file ({path})"
-        return "medium", "Workspace file modification"
-
-    if tool_name == "apply_patch":
-        patch = str(tool_input.get("patch") or "").lower()
-        if any(tok in patch for tok in _SENSITIVE_PATH_TOKENS):
-            return "high", "Patch touches sensitive file"
-        return "medium", "Unified diff patch application"
-
-    if tool_name == "git":
-        action = str(tool_input.get("action") or "").lower()
-        if action in ("push", "reset") or tool_input.get("force"):
-            return "high", f"Git {action or 'operation'} affects shared or committed history"
-        if action in ("commit", "checkout", "pull", "add", "branch"):
-            return "medium", f"Git {action} operation"
-        return "low", "Read-only git query"
-
-    if tool_name in ("glob", "grep"):
-        return "low", "Read-only search"
-
-    if tool_name == "web_fetch":
-        return "low", "Read-only SSRF-guarded URL fetch"
-
-    if tool_name in ("delegate", "delegate_batch"):
-        return "low", "Subagent delegation"
-
-    if tool_name == "memory":
-        action = str(tool_input.get("action") or "search").lower()
-        if action in ("store", "clear"):
-            return "medium", f"Memory {action} operation"
-        return "low", "Read-only memory lookup"
-
-    return "low", "Standard tool call"
+# Re-export policy symbols for backwards compatibility
+__all__ = [
+    "LLMFactory",
+    "MUTATING_GIT_ACTIONS",
+    "READ_ONLY_TOOLS",
+    "SessionManager",
+    "SessionRecord",
+    "WebServerPermissionPolicy",
+    "_extract_patch_paths",
+    "_is_protected_workspace_path",
+    "_touches_protected_path",
+    "classify_tool_risk",
+    "extract_plan_steps",
+]
 
 
 def _now_ts() -> str:
@@ -223,128 +128,6 @@ def _now_iso() -> str:
 
 def _uid(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
-
-
-class WebServerPermissionPolicy(PermissionPolicy):
-    """Policy aligning Gow web UI mode, MCP scopes, security analyzer, and ask/auto policy."""
-
-    def __init__(
-        self,
-        *,
-        mode: str = "build",
-        policy: str = "ask",
-        allowed_tools: set[str] | frozenset[str] | None = None,
-        mcp_tool_scopes: dict[str, str] | None = None,
-        security_analyzer: str = "llm_risk",
-    ) -> None:
-        self.mode = mode
-        self.policy = policy
-        self.allowed_tools = frozenset(allowed_tools or ())
-        self.mcp_tool_scopes: dict[str, str] = dict(mcp_tool_scopes or {})
-        self.security_analyzer = (security_analyzer or "llm_risk").strip().lower()
-
-    def check(self, tool_name: str, tool_input: dict[str, Any]) -> PermissionDecision:
-        if tool_name not in self.allowed_tools:
-            return PermissionDecision(
-                allowed=False,
-                reason=f"tool {tool_name!r} is not enabled in {self.mode!r} mode",
-            )
-
-        protected_hit = _touches_protected_path(tool_name, tool_input)
-        if protected_hit is not None:
-            return PermissionDecision(
-                allowed=False,
-                reason=f"access to protected path {protected_hit!r} (.gow/.git/.kinetic) is denied",
-            )
-
-        mcp_scope = self.mcp_tool_scopes.get(tool_name)
-        if mcp_scope is not None:
-            is_read_only = mcp_scope.lower() == "read_only"
-            if self.mode in ("plan", "review") and not is_read_only:
-                return PermissionDecision(
-                    allowed=False,
-                    reason=f"MCP tool {tool_name!r} (scope={mcp_scope!r}) is disabled in {self.mode!r} mode",
-                )
-            if self.policy == "auto" or is_read_only:
-                if self.security_analyzer == "strict" and not is_read_only:
-                    return PermissionDecision(
-                        allowed=True,
-                        reason=f"Strict security analyzer requires confirmation for MCP {tool_name!r}",
-                        requires_confirmation=True,
-                    )
-                return PermissionDecision(allowed=True, reason=f"MCP tool allowed (scope={mcp_scope})")
-            return PermissionDecision(
-                allowed=True,
-                reason=f"MCP tool {tool_name!r} (scope={mcp_scope}) requires user confirmation",
-                requires_confirmation=True,
-            )
-
-        if self.mode in ("plan", "review"):
-            if tool_name == "file_editor" and tool_input.get("action") != "view":
-                return PermissionDecision(
-                    allowed=False,
-                    reason=f"file edits are disabled in {self.mode!r} mode",
-                )
-            if tool_name == "git" and tool_input.get("action") in MUTATING_GIT_ACTIONS:
-                return PermissionDecision(
-                    allowed=False,
-                    reason=f"mutating git action is disabled in {self.mode!r} mode",
-                )
-            if tool_name == "memory" and tool_input.get("action") in ("store", "clear"):
-                return PermissionDecision(
-                    allowed=False,
-                    reason=f"memory writes are disabled in {self.mode!r} mode",
-                )
-
-        risk_level, risk_reason = classify_tool_risk(tool_name, tool_input)
-        if self.security_analyzer in ("llm_risk", "strict") and risk_level == "high":
-            return PermissionDecision(
-                allowed=True,
-                reason=f"High risk operation requires confirmation: {risk_reason}",
-                requires_confirmation=True,
-            )
-        if self.security_analyzer == "strict":
-            if (
-                tool_name == "file_editor"
-                and str(tool_input.get("action") or "view").lower() != "view"
-                and any(
-                    tok in str(tool_input.get("path") or "").lower()
-                    for tok in _SENSITIVE_PATH_TOKENS
-                )
-            ):
-                return PermissionDecision(
-                    allowed=True,
-                    reason=f"Strict security analyzer requires confirmation: {risk_reason}",
-                    requires_confirmation=True,
-                )
-            if tool_name == "git" and str(tool_input.get("action") or "").lower() in (
-                "commit",
-                "push",
-                "checkout",
-            ):
-                return PermissionDecision(
-                    allowed=True,
-                    reason=f"Strict security analyzer requires confirmation: {risk_reason}",
-                    requires_confirmation=True,
-                )
-
-        if self.policy == "auto":
-            return PermissionDecision(allowed=True, reason="auto-allow policy")
-
-        # Safe ("ask") mode: ask confirmation before shell execution or mutating git ops
-        if tool_name == "run_shell":
-            return PermissionDecision(
-                allowed=True,
-                reason="shell execution requires user confirmation",
-                requires_confirmation=True,
-            )
-        if tool_name == "git" and tool_input.get("action") in ("commit", "push", "checkout", "pull"):
-            return PermissionDecision(
-                allowed=True,
-                reason=f"git {tool_input.get('action')} requires user confirmation",
-                requires_confirmation=True,
-            )
-        return PermissionDecision(allowed=True, reason="allowed by workspace policy")
 
 
 @dataclass
@@ -369,12 +152,14 @@ class ActiveRun:
 
 @dataclass
 class SessionRecord:
-    """In-memory + JSON-persisted session state."""
+    """In-memory + SQLite-persisted session state."""
 
     id: str
     title: str = "Phiên mới"
     updated_at: str = field(default_factory=_now_iso)
     tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
     cost: float = 0.0
     iterations: int = 0
     max_iterations: int = 20
@@ -394,6 +179,8 @@ class SessionRecord:
             "title": self.title,
             "updatedAt": self.updated_at,
             "tokens": self.tokens,
+            "cacheReadTokens": self.cache_read_tokens,
+            "cacheWriteTokens": self.cache_write_tokens,
             "cost": round(self.cost, 6),
             "iterations": self.iterations,
             "maxIterations": self.max_iterations,
@@ -424,6 +211,8 @@ class SessionRecord:
             title=str(raw.get("title") or "Phiên mới"),
             updated_at=str(raw.get("updatedAt") or _now_iso()),
             tokens=int(raw.get("tokens") or 0),
+            cache_read_tokens=int(raw.get("cacheReadTokens") or 0),
+            cache_write_tokens=int(raw.get("cacheWriteTokens") or 0),
             cost=float(raw.get("cost") or 0.0),
             iterations=int(raw.get("iterations") or 0),
             max_iterations=int(raw.get("maxIterations") or 20),
@@ -439,42 +228,6 @@ class SessionRecord:
         )
 
 
-def _tool_verb_and_target(tool_name: str, tool_input: dict[str, Any]) -> tuple[str, str]:
-    if tool_name == "file_editor":
-        action = str(tool_input.get("action") or "view")
-        verb_map = {
-            "view": "Read",
-            "create": "Write",
-            "str_replace": "Edit",
-            "insert": "Insert",
-            "undo_edit": "Undo",
-        }
-        return verb_map.get(action, "File"), str(tool_input.get("path") or ".")
-    if tool_name == "apply_patch":
-        return "Patch", "unified diff"
-    if tool_name == "grep":
-        return "Grep", str(tool_input.get("pattern") or "")
-    if tool_name == "glob":
-        return "Glob", str(tool_input.get("pattern") or "*")
-    if tool_name == "run_shell":
-        return "Shell", str(tool_input.get("command") or "")
-    if tool_name == "git":
-        return f"Git {tool_input.get('action', '')}".strip(), str(
-            tool_input.get("branch") or tool_input.get("message") or "workspace"
-        )
-    if tool_name == "delegate":
-        return "Delegate", f"@{tool_input.get('subagent_name', 'subagent')}"
-    if tool_name == "delegate_batch":
-        tasks_val = tool_input.get("tasks") or []
-        return "Delegate Batch", f"{len(tasks_val)} tasks"
-    if tool_name == "web_fetch":
-        return "Fetch", str(tool_input.get("url") or "")
-    if tool_name == "memory":
-        action = str(tool_input.get("action") or "search")
-        return f"Memory {action}", str(tool_input.get("query") or tool_input.get("text") or "")[:60]
-    return tool_name, json.dumps(tool_input, ensure_ascii=False)[:80]
-
-
 def _litellm_available() -> bool:
     try:
         import litellm  # noqa: F401
@@ -483,11 +236,49 @@ def _litellm_available() -> bool:
     return True
 
 
+class _StreamingMockLLMClient(MockLLMClient):
+    """MockLLMClient subclass that streams text responses incrementally."""
+
+    def chat_stream(
+        self,
+        messages: Any,
+        tools: Any = None,
+        system: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        from types import SimpleNamespace
+
+        resp = self.chat(messages, tools=tools, system=system, **kwargs)
+        if resp.content and not resp.tool_calls:
+            text = resp.content
+            step = 18
+            for idx in range(0, len(text), step):
+                yield SimpleNamespace(type="text", delta=text[idx : idx + step])
+        yield SimpleNamespace(type="done", delta=resp)
+
+
 def _build_demo_mock_llm(prompt: str, mode: str, workspace_root: Path) -> MockLLMClient:
-    """Build a realistic MockLLMClient that exercises real SDK tools + approval hooks."""
+    """Build a realistic streaming MockLLMClient exercising real SDK tools + plan/approval hooks."""
     lower = prompt.lower()
+    if mode == "plan":
+        return _StreamingMockLLMClient(
+            [
+                tool_response(
+                    call_id="demo_plan_glob",
+                    name="glob",
+                    arguments={"pattern": "*"},
+                ),
+                text_response(
+                    "**[Demo Plan Mode]** Kế hoạch đề xuất cho yêu cầu của bạn:\n\n"
+                    f"1. Khảo sát cấu trúc workspace `{workspace_root.name}` và xác định file liên quan\n"
+                    "2. Chỉnh sửa code theo phạm vi đã chọn và kiểm tra auto-diagnostics\n"
+                    "3. Chạy kiểm thử (`pytest` / `ruff`) để xác nhận không có lỗi hồi quy\n"
+                    "4. Rà soát diff và chuẩn bị commit / Pull Request"
+                ),
+            ]
+        )
     if any(k in lower for k in ("pytest", "test", "fix", "shell", "run", "chạy")):
-        return MockLLMClient(
+        return _StreamingMockLLMClient(
             [
                 tool_response(
                     call_id="demo_glob_1",
@@ -510,7 +301,7 @@ def _build_demo_mock_llm(prompt: str, mode: str, workspace_root: Path) -> MockLL
             ]
         )
     if any(k in lower for k in ("delegate", "subagent", "ủy quyền")):
-        return MockLLMClient(
+        return _StreamingMockLLMClient(
             [
                 tool_response(
                     call_id="demo_del_1",
@@ -524,7 +315,7 @@ def _build_demo_mock_llm(prompt: str, mode: str, workspace_root: Path) -> MockLL
             ]
         )
     if any(k in lower for k in ("audit", "security", "bảo mật", "mcp")):
-        return MockLLMClient(
+        return _StreamingMockLLMClient(
             [
                 tool_response(
                     call_id="demo_grep_1",
@@ -538,7 +329,7 @@ def _build_demo_mock_llm(prompt: str, mode: str, workspace_root: Path) -> MockLL
                 ),
             ]
         )
-    return MockLLMClient(
+    return _StreamingMockLLMClient(
         [
             tool_response(
                 call_id="demo_glob_0",
@@ -576,10 +367,15 @@ class SessionManager:
         self._sessions_path = self._state_dir / "sessions.json"
         self._session_store = SqliteSessionStore(self._state_dir / "sessions.db")
         self._uploads_dir = self._state_dir / "uploads"
+        self._screenshots_dir = self._state_dir / "screenshots"
         self._memory_path = self._state_dir / "memory.json"
         self._audit_path = self._state_dir / "audit.jsonl"
         self._skills_dir = self._state_dir / "skills"
         self._runtime_manager = RuntimeManager(self.config.workspace_root, self._state_dir)
+        self._lsp_manager = LSPManager(
+            self.config.workspace_root,
+            allow_spawn=self.config.allow_terminal,
+        )
         self._mcp_manager = MCPManager()
         self._memory: JsonFileMemory | None = None
         self._sessions: dict[str, SessionRecord] = {}
@@ -1053,12 +849,17 @@ class SessionManager:
             self._sessions_path = new_state / "sessions.json"
             self._session_store = SqliteSessionStore(new_state / "sessions.db")
             self._uploads_dir = new_state / "uploads"
+            self._screenshots_dir = new_state / "screenshots"
             self._memory_path = new_state / "memory.json"
             self._audit_path = new_state / "audit.jsonl"
             self._skills_dir = new_state / "skills"
             self._memory = None
             self.settings_store = SettingsStore(new_state / "settings.json")
             self._runtime_manager = RuntimeManager(candidate, new_state)
+            self._lsp_manager.close_all()
+            self._lsp_manager = LSPManager(
+                candidate, allow_spawn=self.config.allow_terminal
+            )
             with self._lock:
                 self._sessions.clear()
             self._load_sessions()
@@ -1066,7 +867,43 @@ class SessionManager:
                 self.create_session(title="Phiên mới")
         else:
             self._runtime_manager = RuntimeManager(candidate, self._state_dir)
+            self._lsp_manager.close_all()
+            self._lsp_manager = LSPManager(
+                candidate, allow_spawn=self.config.allow_terminal
+            )
         return get_workspace_info(candidate)
+
+    # --- LSP & artifacts helpers ---------------------------------------
+
+    def lsp_status(self) -> dict[str, Any]:
+        return self._lsp_manager.status()
+
+    def lsp_query(
+        self,
+        action: str,
+        path: str = "",
+        *,
+        line: int | None = None,
+        character: int | None = None,
+        symbol: str = "",
+    ) -> dict[str, Any]:
+        return self._lsp_manager.query(
+            action,
+            path,
+            line=line,
+            character=character,
+            symbol=symbol,
+        )
+
+    def get_screenshot_path(self, filename: str) -> Path | None:
+        if not _SCREENSHOT_NAME_RE.match(filename or ""):
+            return None
+        candidate = (self._screenshots_dir / filename).resolve()
+        try:
+            candidate.relative_to(self._screenshots_dir.resolve())
+        except ValueError:
+            return None
+        return candidate if candidate.is_file() else None
 
     # --- worktree actions ----------------------------------------------
 
@@ -1372,8 +1209,16 @@ class SessionManager:
         if has_credentials and _litellm_available():
             from kinetic_sdk.llm import AsyncLiteLLMClient
 
+            prompt_cache = bool(
+                self.settings_store.get_raw().get("settings", {}).get("promptCaching", True)
+            )
             return (
-                AsyncLiteLLMClient(model=model, api_key=api_key, api_base=api_base),
+                AsyncLiteLLMClient(
+                    model=model,
+                    api_key=api_key,
+                    api_base=api_base,
+                    prompt_cache=prompt_cache,
+                ),
                 model,
                 False,
                 api_key,
@@ -1404,7 +1249,12 @@ class SessionManager:
             if not is_demo and has_credentials and _litellm_available():
                 from kinetic_sdk.llm import AsyncLiteLLMClient
 
-                return AsyncLiteLLMClient(model=m, api_key=k, api_base=b)
+                prompt_cache = bool(
+                    self.settings_store.get_raw().get("settings", {}).get("promptCaching", True)
+                )
+                return AsyncLiteLLMClient(
+                    model=m, api_key=k, api_base=b, prompt_cache=prompt_cache
+                )
             return MockLLMClient(
                 [text_response(f"[Demo Subagent `{sub_model}`] Đã hoàn tất tác vụ ủy quyền.")]
             )
@@ -1431,10 +1281,17 @@ class SessionManager:
         )
         runtime_env = self.settings_store.get_runtime_env()
 
+        ws_root_path = Path(ws.root_path).resolve()
+        lsp_mgr = (
+            self._lsp_manager
+            if ws_root_path == self.config.workspace_root.resolve()
+            else LSPManager(ws_root_path, allow_spawn=self.config.allow_terminal)
+        )
         tools: list[Tool] = [
             FileTool(ws),
             GlobTool(ws),
             GrepTool(ws),
+            LSPTool(lsp_mgr),
             GitTool(workdir=ws.root_path, secrets=secret_registry),
         ]
         if memory_provider is not None:
@@ -1455,6 +1312,13 @@ class SessionManager:
                 )
 
         tools.append(WebFetchTool())
+        tools.append(
+            BrowserVerifyTool(
+                self._screenshots_dir,
+                allow_localhost=True,
+                block_private_ips=self.config.block_private_urls,
+            )
+        )
 
         settings = raw_bundle["settings"]
         if settings.get("subagentsEnabled", True):
@@ -1506,7 +1370,11 @@ class SessionManager:
             "Be concise, accurate, and inspect real files before making changes."
         )
         if mode == "plan":
-            base += "\nCurrent mode: PLAN. Do not modify files; analyze and propose a clear step-by-step plan."
+            base += (
+                "\nCurrent mode: PLAN. Do not modify files; analyze the codebase and propose a "
+                "clear, actionable numbered Markdown checklist (`1. ...`, `2. ...`) so the user "
+                "can edit and approve the steps before execution."
+            )
         elif mode == "review":
             base += "\nCurrent mode: REVIEW. Inspect code and report bugs, risks, and concrete suggestions without editing."
         if files:
@@ -1585,6 +1453,7 @@ class SessionManager:
         policy: str | None = None,
         files: list[str] | None = None,
         uploads: list[str] | None = None,
+        approved_plan: dict[str, Any] | None = None,
     ) -> AsyncIterator[str]:
         """Run one agent turn and yield Server-Sent Events (``data: {...}\\n\\n``)."""
         rec = self.get_session(session_id)
@@ -1602,6 +1471,41 @@ class SessionManager:
         settings = raw_bundle["settings"]
         effective_policy = policy if policy in ("ask", "auto") else raw_bundle.get("policy", "ask")
         effective_mode = mode if mode in ("build", "plan", "review") else "build"
+        streaming_enabled = bool(settings.get("streamingEnabled", True))
+
+        active_plan_card: dict[str, Any] | None = None
+        if isinstance(approved_plan, dict):
+            raw_steps = approved_plan.get("steps") or []
+            chosen = [
+                str(st.get("label") or "").strip()
+                for st in raw_steps
+                if isinstance(st, dict) and st.get("checked", True) and str(st.get("label") or "").strip()
+            ]
+            if chosen:
+                effective_mode = "build"
+                rec.plan = [{"label": lbl, "status": "active" if i == 0 else "todo"} for i, lbl in enumerate(chosen)]
+                plan_id = str(approved_plan.get("id") or "")
+                for it in rec.items:
+                    if it.get("kind") == "plan_card" and it.get("id") == plan_id:
+                        it["status"] = "executing"
+                        it["steps"] = [
+                            {
+                                "id": str(st.get("id") or _uid("st")),
+                                "label": str(st.get("label") or "").strip(),
+                                "checked": bool(st.get("checked", True)),
+                                "status": "active" if st.get("checked", True) else "skipped",
+                            }
+                            for st in raw_steps
+                            if isinstance(st, dict) and str(st.get("label") or "").strip()
+                        ]
+                        active_plan_card = it
+                        break
+                numbered = "\n".join(f"{i}. {lbl}" for i, lbl in enumerate(chosen, start=1))
+                prompt = (
+                    f"{prompt.strip()}\n\nExecute the following user-approved plan step by step:\n{numbered}"
+                    if prompt.strip()
+                    else f"Execute the following user-approved plan step by step:\n{numbered}"
+                )
 
         pre_items = copy.deepcopy(rec.items)
         pre_conv = {
@@ -2172,15 +2076,25 @@ class SessionManager:
                     rec.items.append(thought_item)
                     push("agent.reasoning_trace", thought_item)
             elif ev.type == "llm.usage":
-                inp = int(ev.payload.get("input_tokens") or 0)
-                out = int(ev.payload.get("output_tokens") or 0)
-                cost = float(ev.payload.get("cost_usd") or 0.0)
+                raw_usage = ev.payload.get("usage")
+                usage_obj: dict[str, Any] = (
+                    raw_usage if isinstance(raw_usage, dict) else ev.payload
+                )
+                inp = int(usage_obj.get("input_tokens") or 0)
+                out = int(usage_obj.get("output_tokens") or 0)
+                c_read = int(usage_obj.get("cache_read_tokens") or 0)
+                c_write = int(usage_obj.get("cache_write_tokens") or 0)
+                cost = float(usage_obj.get("cost_usd") or ev.payload.get("cost_usd") or 0.0)
                 rec.tokens += inp + out
+                rec.cache_read_tokens += c_read
+                rec.cache_write_tokens += c_write
                 rec.cost += cost
                 push(
                     "llm.usage",
                     {
                         "tokens": rec.tokens,
+                        "cacheReadTokens": rec.cache_read_tokens,
+                        "cacheWriteTokens": rec.cache_write_tokens,
                         "cost": round(rec.cost, 6),
                         "inputTokens": inp,
                         "outputTokens": out,
@@ -2286,9 +2200,9 @@ class SessionManager:
                         media_type=first_media,
                         extra_images=extra_imgs or None,
                     )
-                    final_text = await agent.run(None, stream=True)
+                    final_text = await agent.run(None, stream=streaming_enabled)
                 else:
-                    final_text = await agent.run(full_prompt, stream=True)
+                    final_text = await agent.run(full_prompt, stream=streaming_enabled)
                 if not assistant_added:
                     rec.items.append(assistant_item)
                     assistant_added = True
@@ -2299,6 +2213,33 @@ class SessionManager:
                         {"id": assistant_item["id"], "delta": final_text},
                     )
                 assistant_item["streaming"] = False
+
+                if effective_mode == "plan" and assistant_item["text"]:
+                    parsed_steps = extract_plan_steps(assistant_item["text"])
+                    if parsed_steps:
+                        plan_card: dict[str, Any] = {
+                            "id": _uid("pl"),
+                            "kind": "plan_card",
+                            "title": prompt[:90] or "Kế hoạch thực thi",
+                            "status": "draft",
+                            "steps": parsed_steps,
+                        }
+                        rec.items.append(plan_card)
+                        rec.plan = [
+                            {"label": str(st["label"]), "status": "todo"}
+                            for st in parsed_steps
+                        ]
+                        push("plan.proposed", {"item": plan_card, "plan": rec.plan})
+                elif active_plan_card is not None:
+                    active_plan_card["status"] = "completed"
+                    for st in active_plan_card.get("steps") or []:
+                        if isinstance(st, dict) and st.get("checked", True):
+                            st["status"] = "done"
+                    rec.plan = [{"label": p["label"], "status": "done"} for p in rec.plan]
+                    push(
+                        "plan.completed",
+                        {"id": active_plan_card["id"], "plan": rec.plan},
+                    )
 
                 if verifier is not None and verifier.last_outcomes:
                     all_ok = all(o.passed for o in verifier.last_outcomes)
@@ -2356,6 +2297,8 @@ class SessionManager:
                         "title": rec.title,
                         "finalText": assistant_item["text"],
                         "tokens": rec.tokens,
+                        "cacheReadTokens": rec.cache_read_tokens,
+                        "cacheWriteTokens": rec.cache_write_tokens,
                         "cost": round(rec.cost, 6),
                         "iterations": rec.iterations,
                         "gateStatus": rec.gate_status,

@@ -48,7 +48,8 @@
       function renderHeader() {
         const s = cur();
         $('session-title').textContent = s.title;
-        $('top-usage').textContent = `${s.tokens.toLocaleString()} tok · $${s.cost.toFixed(4)}`;
+        const cachedPart = s.cacheReadTokens ? ` (${s.cacheReadTokens.toLocaleString()} cached)` : '';
+        $('top-usage').textContent = `${s.tokens.toLocaleString()} tok${cachedPart} · $${s.cost.toFixed(4)}`;
 
         const live = $('live-status');
         if (state.pendingApproval) {
@@ -341,8 +342,48 @@
           </div>`;
         }
 
+        if (it.kind === 'plan_card') {
+          const steps = Array.isArray(it.steps) ? it.steps : [];
+          const isDraft = (it.status || 'draft') === 'draft';
+          const isExec = it.status === 'executing';
+          const isDone = it.status === 'completed';
+          const badge = isDone
+            ? '<span class="rounded border border-emerald-500/40 bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">completed</span>'
+            : isExec
+            ? '<span class="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-300">executing...</span>'
+            : '<span class="rounded border border-sky-500/40 bg-sky-500/15 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">editable plan</span>';
+          return `<div data-plan-card="${esc(it.id)}" class="rounded-xl border border-lineStrong bg-elevated px-4 py-3 space-y-2.5">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="text-xs font-semibold text-ink truncate">Kế hoạch thực thi</span>
+                ${badge}
+              </div>
+              <span class="font-mono text-[10.5px] text-inkFaint shrink-0">${steps.filter((st) => st.checked !== false).length}/${steps.length} bước</span>
+            </div>
+            <div class="space-y-1.5">
+              ${steps
+                .map(
+                  (st, idx) => `<div class="flex items-center gap-2 rounded-lg border border-line bg-panel px-2.5 py-1.5">
+                    <input type="checkbox" data-plan-chk="${esc(it.id)}" data-step-idx="${idx}" ${st.checked !== false ? 'checked' : ''} ${!isDraft ? 'disabled' : ''} class="plan-step-chk h-3.5 w-3.5 shrink-0 accent-white cursor-pointer" />
+                    <input type="text" data-plan-input="${esc(it.id)}" data-step-idx="${idx}" value="${esc(st.label || '')}" ${!isDraft ? 'readonly' : ''} class="plan-step-input min-w-0 flex-1 bg-transparent text-xs ${st.checked === false ? 'line-through text-inkFaint' : 'text-ink'} focus:outline-none" />
+                    ${isDraft ? `<button type="button" data-plan-del="${esc(it.id)}" data-step-idx="${idx}" class="plan-step-del text-inkFaint hover:text-rose-400 text-xs px-1" title="Xóa bước">×</button>` : ''}
+                  </div>`
+                )
+                .join('')}
+            </div>
+            ${
+              isDraft
+                ? `<div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <button type="button" data-plan-add="${esc(it.id)}" class="plan-step-add rounded-lg border border-lineStrong px-2.5 py-1 text-[11px] text-inkMuted hover:bg-hover hover:text-ink transition">+ Thêm bước</button>
+                    <button type="button" data-plan-exec="${esc(it.id)}" class="plan-execute-btn rounded-lg bg-ink px-3 py-1 text-xs font-semibold text-canvas hover:bg-neutral-300 transition">Execute Plan →</button>
+                  </div>`
+                : ''
+            }
+          </div>`;
+        }
+
         if (it.kind === 'assistant') {
-          return `<div class="px-1 text-[14.5px] leading-7 text-neutral-200 ${it.streaming ? 'typing-cursor' : ''}">${renderMarkdown(it.text)}</div>`;
+          return `<div data-assistant-id="${esc(it.id)}" class="px-1 text-[14.5px] leading-7 text-neutral-200 ${it.streaming ? 'typing-cursor' : ''}">${renderMarkdown(it.text)}</div>`;
         }
 
         if (it.kind === 'system') {

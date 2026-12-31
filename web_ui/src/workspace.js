@@ -15,8 +15,28 @@
               <select id="git-branch-select" class="max-w-[140px] rounded border border-lineStrong bg-elevated px-2 py-0.5 font-mono text-[11px] text-ink focus:outline-none">${branchOptions}</select>
               <button type="button" id="git-new-branch-btn" class="rounded border border-line bg-elevated px-2 py-0.5 text-[10.5px] text-inkMuted hover:text-ink transition">+ Branch</button>
             </div>
-            <button type="button" id="git-push-btn" class="rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-[10.5px] text-sky-200 hover:bg-sky-500/20 transition">Push</button>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" id="git-pr-btn" class="rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 text-[10.5px] text-emerald-200 hover:bg-emerald-500/20 transition">Create PR</button>
+              <button type="button" id="git-push-btn" class="rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-[10.5px] text-sky-200 hover:bg-sky-500/20 transition">Push</button>
+            </div>
           </div>`;
+        const prPanel = state.prDraftOpen
+          ? `<div class="rounded-xl border border-emerald-500/30 bg-panel p-3 space-y-2 text-xs">
+              <div class="flex items-center justify-between gap-2">
+                <span class="font-medium text-emerald-200">Tạo Pull Request (${esc(state.prDraft?.branch || state.branch)} → ${esc(state.prDraft?.baseBranch || 'main')})</span>
+                <button type="button" id="git-pr-cancel" class="text-[11px] text-inkFaint hover:text-ink">Đóng</button>
+              </div>
+              <input id="git-pr-title" type="text" value="${esc(state.prDraft?.title || '')}" placeholder="PR title..." class="w-full rounded-md border border-lineStrong bg-elevated px-2.5 py-1 text-xs text-ink focus:outline-none" />
+              <textarea id="git-pr-body" rows="4" placeholder="PR description (Markdown)..." class="w-full rounded-md border border-lineStrong bg-elevated p-2 font-mono text-[11px] text-ink focus:outline-none">${esc(state.prDraft?.body || '')}</textarea>
+              <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-inkMuted">
+                <div class="flex items-center gap-3">
+                  <label class="inline-flex items-center gap-1.5 cursor-pointer"><input id="git-pr-draft" type="checkbox" class="accent-white" /> Draft</label>
+                  <label class="inline-flex items-center gap-1.5 cursor-pointer"><input id="git-pr-tests" type="checkbox" class="accent-white" /> Chạy TestGate</label>
+                </div>
+                <button type="button" id="git-pr-submit" class="rounded-md bg-emerald-500 px-3 py-1 text-[11px] font-semibold text-canvas hover:bg-emerald-400 transition">Mở PR</button>
+              </div>
+            </div>`
+          : '';
         const wtBanner = s.worktreeBranch
           ? `<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-[11px]">
               <span class="font-mono text-sky-200 truncate">worktree: ${esc(s.worktreeBranch)}</span>
@@ -49,7 +69,7 @@
               )
               .join('')
           : '<div class="py-12 text-center text-xs text-inkFaint">Chưa có thay đổi file trong phiên này.</div>';
-        $('pane-changes').innerHTML = gitBar + wtBanner + commitBar + diffCards;
+        $('pane-changes').innerHTML = gitBar + prPanel + wtBanner + commitBar + diffCards;
 
         // Files
         const filesList = state.workspaceFiles.length ? state.workspaceFiles : WORKSPACE_FILES;

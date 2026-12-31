@@ -402,7 +402,7 @@ class LiteLLMClient(LLMClient):
 
     @staticmethod
     def _parse_usage(raw: Any) -> dict[str, int]:
-        """Normalise token usage to ``{input_tokens, output_tokens}``."""
+        """Normalise token usage to ``{input_tokens, output_tokens, ...}``."""
         usage = getattr(raw, "usage", None)
         if usage is None:
             return {}
@@ -410,9 +410,22 @@ class LiteLLMClient(LLMClient):
         out = getattr(usage, "completion_tokens", None)
         result: dict[str, int] = {}
         if inp is not None:
-            result["input_tokens"] = inp
+            result["input_tokens"] = int(inp)
         if out is not None:
-            result["output_tokens"] = out
+            result["output_tokens"] = int(out)
+        # Prompt cache accounting (Anthropic direct fields + OpenAI/Gemini prompt_tokens_details)
+        cache_read = getattr(usage, "cache_read_input_tokens", None)
+        if cache_read is None:
+            details = getattr(usage, "prompt_tokens_details", None)
+            if isinstance(details, dict):
+                cache_read = details.get("cached_tokens")
+            elif details is not None:
+                cache_read = getattr(details, "cached_tokens", None)
+        if cache_read is not None and int(cache_read) > 0:
+            result["cache_read_tokens"] = int(cache_read)
+        cache_write = getattr(usage, "cache_creation_input_tokens", None)
+        if cache_write is not None and int(cache_write) > 0:
+            result["cache_write_tokens"] = int(cache_write)
         return result
 
     # --- public API ---------------------------------------------------
@@ -515,6 +528,9 @@ class LiteLLMClient(LLMClient):
         stop_reason: str | None = None
         usage: dict[str, int] = {}
         for chunk in stream:
+            u = getattr(chunk, "usage", None)
+            if u is not None:
+                usage.update(self._parse_usage(chunk))
             choice = None
             try:
                 choice = chunk.choices[0]
@@ -549,9 +565,6 @@ class LiteLLMClient(LLMClient):
             fr = getattr(choice, "finish_reason", None)
             if fr:
                 stop_reason = self._map_stop_reason(fr)
-            u = getattr(chunk, "usage", None)
-            if u is not None:
-                usage.update(self._parse_usage(chunk))
         tool_calls = [
             self._tool_call_from_fragments(slot)
             for _, slot in sorted(tool_fragments.items())
@@ -608,6 +621,32 @@ class LiteLLMClient(LLMClient):
         request.update(kwargs)
         return self._apply_prompt_cache(request)
 
+    @classmethod
+    def _apply_prompt_cache_for_model(
+        cls,
+        model_name: str,
+        enabled: bool,
+        request: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Insert Anthropic prompt-cache breakpoints into *request* when supported."""
+        model = model_name.lower()
+        if not (enabled and ("anthropic" in model or "claude" in model)):
+            return request
+        messages = list(request.get("messages", []))
+        if not messages:
+            return request
+        system_idx = 0 if messages[0].get("role") == "system" else None
+        if system_idx is not None:
+            messages[0] = cls._with_cache_control(messages[0])
+        first = system_idx + 1 if system_idx is not None else 0
+        if first < len(messages):
+            messages[first] = cls._with_cache_control(messages[first])
+        last = len(messages) - 1
+        if last > first:
+            messages[last] = cls._with_cache_control(messages[last])
+        request["messages"] = messages
+        return request
+
     def _apply_prompt_cache(self, request: dict[str, Any]) -> dict[str, Any]:
         """Insert Anthropic prompt-cache breakpoints into a built request.
 
@@ -618,23 +657,7 @@ class LiteLLMClient(LLMClient):
         the growing tail are both reused across turns. Disabled with
         ``prompt_cache=False``.
         """
-        model = self.model.lower()
-        if not (self.prompt_cache and ("anthropic" in model or "claude" in model)):
-            return request
-        messages = list(request.get("messages", []))
-        if not messages:
-            return request
-        system_idx = 0 if messages[0].get("role") == "system" else None
-        if system_idx is not None:
-            messages[0] = self._with_cache_control(messages[0])
-        first = system_idx + 1 if system_idx is not None else 0
-        if first < len(messages):
-            messages[first] = self._with_cache_control(messages[first])
-        last = len(messages) - 1
-        if last > first:
-            messages[last] = self._with_cache_control(messages[last])
-        request["messages"] = messages
-        return request
+        return self._apply_prompt_cache_for_model(self.model, self.prompt_cache, request)
 
     @staticmethod
     def _with_cache_control(message: dict[str, Any]) -> dict[str, Any]:

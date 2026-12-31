@@ -1,176 +1,123 @@
-# Gow — Kinetic Agent SDK (core)
+# Gow — AI Coding Agent & Kinetic Agent SDK
 
-Lõi **Kinetic Agent SDK**: vòng lặp agent (sync + async), sub-agent/delegation, LLM client,
-context/memory, tool, MCP, workspace, security… Tách ra từ repo gốc
-[`maycockwollam-netizen/Kinetic-Sdk-agents-`](https://github.com/maycockwollam-netizen/Kinetic-Sdk-agents-),
-giữ lại phần lõi + test + tài liệu + công cụ đo hiệu năng.
+**Gow** là nền tảng AI Coding Agent hoàn chỉnh (Web UI + CLI + FastAPI/SSE Server + Telegram Bot) xây trên lõi **Kinetic Agent SDK** (sync + async loop, sub-agent delegation, MCP client/server, AST Repo-Map, LSP, Auto-Diagnostics, Time-Travel Checkpoints, TestGateVerifier, và lớp bảo mật chuyên sâu).
 
-## Cấu trúc
+## Tính năng nổi bật
 
-```
+- **Lõi Kinetic Agent SDK (`kinetic_sdk/`)**: Vòng lặp sync (`Agent`) & async (`AsyncAgent`) dùng chung lõi hiệu ứng (`loop_steps.py`, ADR-0010), hỗ trợ subagent song song (`AsyncDelegateBatchTool`), bộ nhớ dài hạn (`JsonFileMemory`, `VectorMemory`), tóm tắt ngữ cảnh (`SummarizingContextManager`), `RunBudget`, `TestGateVerifier`, `Replay`, OpenTelemetry, và `SecretValue` / `redact_secrets`.
+- **Web Workbench (`gow-server` + `web_ui/`)**:
+  - **Token Streaming (SSE) & Prompt Caching**: Stream từng chữ mượt mà (cập nhật DOM tại chỗ), chèn cache breakpoint cho Anthropic/OpenAI/Gemini và hiển thị số token tiết kiệm (`cached`) ngay trên header.
+  - **Interactive Plan Mode**: Chế độ `Plan` tự động trích xuất checklist có thể sửa, bật/tắt, thêm/xóa bước trực tiếp trên timeline rồi bấm **Execute Plan →** để chuyển sang `Build`.
+  - **AST Repo-Map & Post-Edit Auto-Diagnostics**: Tự lập bản đồ cấu trúc mã nguồn (Python/TS/JS/Go/Rust) và tự chạy chẩn đoán sau mỗi lần sửa file (`file_editor` / `apply_patch`) để báo lỗi ngay lại cho LLM.
+  - **Time-Travel Checkpoints (Rewind & Fork)**: Chụp snapshot workspace trước mỗi lượt chat (hỗ trợ Git tree SHA & non-Git fallback, bảo toàn `.gitignore`/`.env`) để quay ngược cả hội thoại lẫn mã nguồn hoặc rẽ nhánh session.
+  - **Interactive PTY Terminal**: Terminal tương tác qua WebSocket + `xterm.js` đóng gói sẵn 100% offline.
+  - **LSP Code Intelligence & Headless Browser Verifier**: `LSPTool` (`definition`, `references`, `hover`, `symbols`, `diagnostics` với AST fallback) và `BrowserVerifyTool` (Playwright + HTTP/HTML fallback có SSRF guard).
+  - **Git & GitHub PR Workflow**: Xem diff, Stage/Unstage, Revert, tạo nhánh, Commit, Push, và tạo Pull Request kèm tùy chọn chạy `TestGateVerifier` ngay trên UI hoặc CLI.
+  - **28 LLM Providers + Runtime Isolation**: Hỗ trợ OpenAI, Anthropic, Gemini, DeepSeek, OpenRouter, Ollama, Custom Base URL; chạy tool ở chế độ `local`, `git worktree`, hoặc `Docker` (giới hạn `--cpus`, `--memory`, `--pids-limit`).
+- **Terminal CLI (`gow`)**: Dùng chung SQLite `sessions.db` & `.gow/settings.json` với Web UI — hỗ trợ REPL tương tác, one-shot prompt, pipe stdin, `gow sessions`, `gow map`, `gow checkpoints`, `gow rewind`, `gow fork`, `gow pr`, `gow lsp`.
+- **Bảo mật mặc định an toàn**: `--auth-token` (Bearer/Cookie + rate limit 429), CSWSH Origin check cho WebSocket PTY, `--disable-terminal`, SSRF guard cho MCP/LLM/Browser, MCP SSE same-origin, chặn truy cập `.gow`/`.git`/`.kinetic`, và ẩn token `GitTool` khỏi `argv`.
+
+## Cấu trúc thư mục
+
+```text
 .
-├── kinetic_sdk/                 # 24 subpackage: agent, subagent, llm, context, memory, ...
-├── tests/                       # ~2.000 unit test (+ tests/integration cho LLM thật)
-├── docs/                        # kiến trúc, ADR, ghi chú từng engine
-├── examples/                    # ví dụ sử dụng
-├── benchmarks/                  # 11 task benchmark + solution patch
-├── scripts/                     # chạy baseline, sinh architecture baseline
-├── kpi_sdk/                     # harness đo benchmark
-├── pyproject.toml               # metadata + cấu hình ruff / mypy / pytest
-├── CHANGELOG.md, AGENTS.md
-└── .github/                     # CI (lint/typecheck/test/audit/bench/integration) + Dependabot
+├── kinetic_sdk/                 # Lõi SDK + Web Server (server/, agent/, subagent/, llm/, mcp/, files/, git/, security/, ...)
+├── web_ui/                      # Giao diện dark monochrome offline-first + vendored xterm.js
+├── tests/                       # 2.130+ unit & security tests (+ tests/integration cho LLM thật)
+├── benchmarks/ & kpi_sdk/       # Benchmark harness + 10 task mẫu + BENCH_REAL_RUNNER
+├── docs/                        # Kiến trúc, ADR-0010, hướng dẫn baseline
+├── examples/                    # Ví dụ SDK & server
+├── gow.py / web_server.py       # Entrypoint CLI & Web Server
+├── bot_telegram.py              # Telegram bot đồng bộ .gow/settings.json
+├── Dockerfile & docker-compose.yml
+└── pyproject.toml
 ```
 
-## Cài đặt
+## Cài đặt nhanh
 
 ```bash
-pip install -e ".[dev,llm]"      # lõi + litellm + pytest/ruff/mypy
+# Cài đầy đủ (SDK + Web Server + LiteLLM + dev tools)
+pip install -e ".[server,llm,tokens,dev]"
+
+# Hoặc cài tất cả extras
+pip install -e ".[all]"
 ```
 
-Extras: `llm`, `memory`, `tokens`, `otel`, `telegram`, `dev`, `all`.
+Extras khả dụng: `llm`, `server`, `memory`, `tokens`, `otel`, `telegram`, `dev`, `all`.
 
-## Kiểm tra
+## Khởi chạy Web Server & Web UI
 
 ```bash
-pytest -q                  # ~1.950 test, integration tự bỏ qua
-ruff check kinetic_sdk tests
+export OPENAI_API_KEY="sk-..."          # tùy chọn — có thể cấu hình trực tiếp trong Settings → LLM
+gow-server --workspace . --port 8000    # hoặc: python web_server.py --workspace . --port 8000
+```
+
+Triển khai bảo mật trên LAN / VPS:
+
+```bash
+gow-server --host 0.0.0.0 --port 8000 --workspace /path/to/repo \
+  --auth-token "your-strong-secret" \
+  --cors-origin "https://gow.example.com"
+```
+
+Chạy bằng Docker Compose:
+
+```bash
+GOW_AUTH_TOKEN="your-strong-secret" docker compose up --build
+```
+
+## Sử dụng Terminal CLI (`gow`)
+
+```bash
+gow                                      # REPL tương tác (chia sẻ sessions.db với Web UI)
+gow "giải thích kiến trúc auth"          # One-shot prompt
+git diff | gow -m review "review diff"   # Pipe stdin + Review mode
+gow -m plan "thiết kế tính năng cache"   # Plan mode
+gow --server http://127.0.0.1:8000       # Kết nối vào daemon gow-server đang chạy
+gow sessions                             # Liệt kê các phiên chia sẻ
+gow map                                  # In AST Repo-Map của workspace
+gow checkpoints                          # Xem danh sách checkpoint
+gow rewind <cp_id>                       # Quay lại chat & file trước checkpoint
+gow pr draft                             # Tạo bản nháp Pull Request từ nhánh hiện tại
+gow pr create "feat: ..."                # Push nhánh và mở Pull Request qua gh CLI
+gow lsp status                           # Kiểm tra trạng thái Language Server / AST fallback
+```
+
+## Chạy Telegram Bot
+
+```bash
+export TELEGRAM_BOT_TOKEN="..."
+export ALLOWED_USER_ID="123456789"       # fail-closed: bắt buộc chỉ định user ID
+python bot_telegram.py
+```
+
+## Kiểm tra & Chất lượng mã nguồn
+
+```bash
+python3 web_ui/build_bundle.py --check
+ruff check kinetic_sdk kpi_sdk scripts tests examples web_server.py gow.py bot_telegram.py
 mypy
+pytest -q                                # 2.130+ test (integration tự bỏ qua)
 ```
 
-Chạy integration test với LLM thật (mặc định bị deselect):
+Chạy integration test với LLM thật:
 
 ```bash
 KINETIC_INTEGRATION_API_KEY=... KINETIC_INTEGRATION_MODEL=openai/gpt-4o-mini \
   pytest -m integration -q
 ```
 
-## Benchmark smoke
+Chạy benchmark (mock hoặc model thật qua `BENCH_REAL_RUNNER`):
 
 ```bash
+# Mock smoke
 MODEL=mock PROFILE=mock RUNS=1 OUTPUT_DIR=baseline-smoke bash scripts/run_baseline.sh
-python scripts/make_baseline.py baseline-smoke/results.json --output baseline-smoke/baseline.json
-```
 
-## Chạy lệnh + "hoàn thành có kiểm tra"
-
-Agent chỉ đọc/ghi file thì không tự kiểm chứng được việc mình làm. Hai mảnh ghép
-mới (đưa từ repo gốc trở lại, viết lại theo chuẩn của bản này):
-
-```python
-from kinetic_sdk.agent import Agent, TestGateVerifier
-from kinetic_sdk.terminal import TerminalTool
-from kinetic_sdk.security.policy import AllowListPolicy
-
-agent = Agent(
-    llm=llm,
-    tools=[TerminalTool("."), *coding_tools],
-    permission_policy=AllowListPolicy(["run_shell", "read_file", "write_file"]),
-    answer_verifier=TestGateVerifier(["pytest -q", "ruff check ."], root="."),
-    max_verification_retries=2,
-)
-agent.run("sửa bug trong parser và chứng minh là đã sửa")
-```
-
-- **`TerminalTool`** (`run_shell`): chạy lệnh trong `root` (chặn `..`), timeout
-  cứng (SIGKILL cả process group), cắt output head+tail, `idempotent = False`
-  (không tự retry lệnh có side-effect), tuỳ chọn `image=` để chạy trong container
-  qua `docker/` wrapper. Mặc định bị **deny-by-default** như mọi tool khác.
-- **`TestGateVerifier`**: là `answer_verifier` — agent chỉ được coi là xong khi
-  mọi lệnh exit 0. Lệnh đỏ → vòng verification có sẵn biến nó thành 1 lượt sửa
-  (kèm tail output) thay vì trả lời "đã xong"; hết lượt thì raise
-  `AnswerNotVerifiedError`.
-
-## Ghi chú
-
-- Không có endpoint/model nào bị hardcode: classifier FLASH/MAX đọc
-  `KINETIC_CLASSIFIER_MODEL` / `KINETIC_CLASSIFIER_API_BASE` / `KINETIC_CLASSIFIER_API_KEY`
-  (xem mục *Cấu hình classifier* bên dưới). Chưa cấu hình thì task luôn chạy ở MAX.
-- Các subpackage phía sản phẩm (`cli`, `server`, `browser`, `codemap`, `plugin`, `terminal`,
-  `todo`, `workflow`, `profiles`, `eval`) **không** nằm trong bản tách này, nên 39 file test
-  tương ứng của repo gốc cũng không được mang theo. Cần thì lấy lại từ repo gốc.
-
-## License
-
-MIT — xem `LICENSE`.
-
----
-
-# SDK details
-
-Bản tách từ repo `maycockwollam-netizen/Kinetic-Sdk-agents-`, chỉ giữ lại `agent`, `subagent` và đúng 21 subpackage phụ thuộc bắc cầu cần thiết (23/38 subpackage, 261 file Python, ~2 MB chưa nén). Đã bỏ `cli`, `server`, `browser`, `codemap`, `eval`, `testing`, `benchmarks`, `docs`, `tests`, `kpi_sdk`, `rust/`.
-
-## 23 subpackage giữ lại
-`agent`, `context`, `conversation`, `docker`, `event`, `files`, `git`, `hooks`, `llm`, `mcp`, `memory`, `observability`, `provider`, `replay`, `routing`, `secret`, `security`, `skills`, `subagent`, `tool`, `verify`, `web`, `workspace`.
-
-## Cài đặt (Python thuần, không cần Rust/maturin)
-```bash
-pip install -e ".[all]"
-```
-
-Chỉ cần chạy lõi không dùng Telegram:
-```bash
-pip install -e ".[llm]"
-```
-
-## Chạy Web Server + Web UI (FastAPI + SSE)
-```bash
-pip install -e ".[server,llm,tokens]"
-export OPENAI_API_KEY="api_key_cua_ban"   # tùy chọn (hoặc nhập trực tiếp trong Settings → LLM)
-python web_server.py --workspace . --port 8000
-# hoặc: gow-server --workspace . --port 8000
-```
-
-Tùy chọn bảo mật & multi-workspace khi triển khai LAN/VPS:
-```bash
-gow-server --host 0.0.0.0 --port 8000 --workspace /path/to/repo \
-  --auth-token "chuoi-bi-mat" \
-  --disable-terminal \
-  --extra-workspace /path/to/other-repo \
-  --allow-workspace-switch
-```
-
-Hoặc chạy bằng Docker Compose:
-```bash
-GOW_WORKSPACE=/path/to/repo GOW_AUTH_TOKEN="chuoi-bi-mat" docker compose up -d --build
-```
-
-Tính năng tích hợp sẵn trên **gow-web-ui** (lưu tại `.gow/`):
-- **28 nhà cung cấp LLM** (preset + custom OpenAI-compatible), tự nhận provider theo model cho subagent và nút **Test kết nối LLM**.
-- **Bảo mật & kiểm soát**: Bearer `--auth-token` / `GOW_AUTH_TOKEN`, `--disable-terminal`, Security Analyzer (`llm_risk` / `strict` / `none`) với badge rủi ro trên approval card, và `JSONLAuditLogger` xem/xóa trực tiếp ở tab **Events → Audit**.
-- **MCP & Skills**: kết nối MCP (`stdio`/`sse`/`http`, phân quyền theo scope), quản lý **Agent Skills** (`SKILL.md` + quét an toàn khi import `.zip`), và `WebFetchTool` chống SSRF.
-- **Memory, Condenser & Multimodal**: `JsonFileMemory` bền vững (`GET/DELETE /api/memory`), tóm tắt/nén context thật (`/compact`), đính kèm file & ảnh qua `/api/uploads`.
-- **Runtime & Git**: hỗ trợ `local`, git `worktree` cách ly (Merge / Xóa WT), và `docker` sandbox (`dockerImage`), kèm trình sửa file inline, **Revert** & **Commit** nhanh.
-- **Subagents & Integrations**: thẻ subagent realtime (`delegate` + `delegate_batch`), tự động đặt tiêu đề phiên (`titleModel`), kiểm tra kết nối & gửi thông báo Slack/Discord/Telegram, chuyển đổi song ngữ `vi`/`en`.
-
-## Chạy bot Telegram (đồng bộ `.gow/settings.json`)
-```bash
-export GOW_WORKSPACE="."                   # tự đọc model, API key, subagent và TELEGRAM_TOKEN từ .gow/settings.json
-export ALLOWED_USER_ID="123456789"         # bắt buộc (fail-closed)
-export TELEGRAM_BOT_TOKEN="token_bot"      # tùy chọn nếu đã lưu trong Secrets Vault
-python bot_telegram.py
-```
-
-Bot hỗ trợ `/start`, `/status`, `/reset`, `FileTool`, `GlobTool`, `GrepTool`, `GitTool`, `WebFetchTool`, `MemoryTool`, và `DelegateTool` (đã `.bind(agent)` đầy đủ).
-
-## Cấu hình classifier FLASH/MAX (tùy chọn)
-
-`LiteLLMClassifier` / `AsyncLiteLLMClassifier` không hardcode endpoint hay model nào.
-Nếu không cấu hình, chúng không gọi mạng và luôn route task sang `MAX` (an toàn).
-Cấu hình qua tham số hoặc biến môi trường:
-
-```bash
-export KINETIC_CLASSIFIER_MODEL="openai/gpt-4o-mini"        # bắt buộc
-export KINETIC_CLASSIFIER_API_KEY="..."                     # bắt buộc
-export KINETIC_CLASSIFIER_API_BASE="https://..."            # tùy chọn
-```
-
-```python
-classifier = LiteLLMClassifier(
-    model="openai/gpt-4o-mini",
-    api_key=...,            # hoặc để None -> đọc KINETIC_CLASSIFIER_API_KEY
-    api_base=None,          # None -> endpoint mặc định của provider
-)
+# Model thật
+OPENAI_API_KEY=... BENCH_REAL_RUNNER=1 MODEL=openai/gpt-4o-mini RUNS=1 \
+  OUTPUT_DIR=baseline-real bash scripts/run_baseline.sh
 ```
 
 ## License
-MIT — giữ nguyên file `LICENSE` từ repo gốc.
+
+MIT — xem [LICENSE](LICENSE).
