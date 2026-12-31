@@ -16,6 +16,7 @@
               <button type="button" id="git-new-branch-btn" class="rounded border border-line bg-elevated px-2 py-0.5 text-[10.5px] text-inkMuted hover:text-ink transition">+ Branch</button>
             </div>
             <div class="flex items-center gap-1.5 shrink-0">
+              <button type="button" id="diff-view-toggle" class="rounded border border-line bg-elevated px-2 py-0.5 text-[10.5px] text-inkMuted hover:text-ink transition" title="Chuyển chế độ xem Diff Unified / Side-by-Side">${state.diffSplitMode ? 'Unified' : 'Split'}</button>
               <button type="button" id="git-pr-btn" class="rounded border border-emerald-500/40 bg-emerald-500/10 px-2.5 py-0.5 text-[10.5px] text-emerald-200 hover:bg-emerald-500/20 transition">Create PR</button>
               <button type="button" id="git-push-btn" class="rounded border border-sky-500/40 bg-sky-500/10 px-2.5 py-0.5 text-[10.5px] text-sky-200 hover:bg-sky-500/20 transition">Push</button>
             </div>
@@ -52,6 +53,52 @@
               <button type="button" id="git-commit-btn" class="shrink-0 rounded-md bg-ink px-2.5 py-1 text-[11px] font-semibold text-canvas hover:bg-neutral-300 transition">Commit</button>
             </div>`
           : '';
+        function renderSplitDiffLines(lines, filePath) {
+          const rows = [];
+          let i = 0;
+          let lineIdx = 0;
+          while (i < lines.length) {
+            const ln = lines[i] || '';
+            if (ln.startsWith('@@')) {
+              rows.push(`<div class="grid grid-cols-2 border-y border-line/60 bg-elevated/60 font-mono text-[10.5px] text-sky-300"><div class="col-span-2 px-2 py-0.5">${esc(ln)}</div></div>`);
+              i += 1;
+              continue;
+            }
+            if (ln.startsWith('-') && !ln.startsWith('---')) {
+              const next = lines[i + 1] || '';
+              if (next.startsWith('+') && !next.startsWith('+++')) {
+                lineIdx += 1;
+                rows.push(`<div class="group grid grid-cols-2 border-b border-line/30 font-mono text-[11px]">
+                  <div class="bg-rose-500/10 text-rose-200 px-2 py-0.5 whitespace-pre-wrap break-all border-r border-line/50">${esc(ln)}</div>
+                  <div class="bg-emerald-500/10 text-emerald-200 px-2 py-0.5 whitespace-pre-wrap break-all flex items-start justify-between gap-1"><span>${esc(next)}</span><button type="button" data-diff-comment-file="${esc(filePath)}" data-diff-comment-line="${esc(next.slice(1).trim().slice(0, 80))}" class="diff-comment-btn opacity-0 group-hover:opacity-100 shrink-0 rounded bg-panel px-1 text-[9.5px] text-sky-300 border border-line" title="Nhận xét dòng này cho Agent">+💬</button></div>
+                </div>`);
+                i += 2;
+                continue;
+              }
+              rows.push(`<div class="grid grid-cols-2 border-b border-line/30 font-mono text-[11px]">
+                <div class="bg-rose-500/10 text-rose-200 px-2 py-0.5 whitespace-pre-wrap break-all border-r border-line/50">${esc(ln)}</div>
+                <div class="bg-rail/40 px-2 py-0.5"></div>
+              </div>`);
+              i += 1;
+              continue;
+            }
+            if (ln.startsWith('+') && !ln.startsWith('+++')) {
+              lineIdx += 1;
+              rows.push(`<div class="group grid grid-cols-2 border-b border-line/30 font-mono text-[11px]">
+                <div class="bg-rail/40 px-2 py-0.5 border-r border-line/50"></div>
+                <div class="bg-emerald-500/10 text-emerald-200 px-2 py-0.5 whitespace-pre-wrap break-all flex items-start justify-between gap-1"><span>${esc(ln)}</span><button type="button" data-diff-comment-file="${esc(filePath)}" data-diff-comment-line="${esc(ln.slice(1).trim().slice(0, 80))}" class="diff-comment-btn opacity-0 group-hover:opacity-100 shrink-0 rounded bg-panel px-1 text-[9.5px] text-sky-300 border border-line" title="Nhận xét dòng này cho Agent">+💬</button></div>
+              </div>`);
+              i += 1;
+              continue;
+            }
+            rows.push(`<div class="grid grid-cols-2 border-b border-line/20 font-mono text-[11px] text-inkMuted">
+              <div class="px-2 py-0.5 whitespace-pre-wrap break-all border-r border-line/40">${esc(ln)}</div>
+              <div class="px-2 py-0.5 whitespace-pre-wrap break-all">${esc(ln)}</div>
+            </div>`);
+            i += 1;
+          }
+          return rows.join('');
+        }
         const diffCards = s.diffs.length
           ? s.diffs
               .map(
@@ -60,11 +107,12 @@
                     <span class="font-mono text-neutral-200 truncate">${esc(d.file)}${d.staged ? ' <span class="ml-1 rounded bg-emerald-500/15 border border-emerald-500/30 px-1 py-0.5 text-[9.5px] text-emerald-300">staged</span>' : ''}</span>
                     <div class="flex items-center gap-1.5 shrink-0">
                       <span class="font-mono text-[10.5px]"><span class="text-emerald-400">+${d.add}</span> <span class="text-rose-400">-${d.del}</span></span>
+                      <button type="button" data-diff-comment-file="${esc(d.file)}" data-diff-comment-line="" class="diff-comment-btn rounded border border-line px-1.5 py-0.5 text-[10px] text-inkMuted hover:border-sky-500/40 hover:text-sky-300 transition" title="Nhận xét file này gửi cho Agent">💬</button>
                       <button type="button" data-stage-file="${esc(d.file)}" data-staged="${d.staged ? '1' : '0'}" class="diff-stage-btn rounded border border-line px-1.5 py-0.5 text-[10px] text-inkMuted hover:border-emerald-500/40 hover:text-emerald-300 transition">${d.staged ? 'Unstage' : 'Stage'}</button>
                       <button type="button" data-revert-file="${esc(d.file)}" class="diff-revert-btn rounded border border-line px-1.5 py-0.5 text-[10px] text-inkMuted hover:border-rose-500/40 hover:text-rose-300 transition">Revert</button>
                     </div>
                   </div>
-                  <div class="py-1">${renderDiffLines(d.lines)}</div>
+                  <div class="py-1">${state.diffSplitMode ? renderSplitDiffLines(d.lines, d.file) : renderDiffLines(d.lines)}</div>
                 </div>`
               )
               .join('')

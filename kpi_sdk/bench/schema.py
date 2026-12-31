@@ -12,12 +12,46 @@ one run directory (``results.json``) and derives the summary that
 """
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
 FORMAT = "kinetic-benchmark-results-v1"
 
 VALID_STATUSES = ("passed", "failed", "infra_error")
+
+_Z_95 = 1.959963984540054
+
+
+def wilson_score_interval(
+    successes: int, total: int, *, z: float = _Z_95
+) -> dict[str, Any]:
+    """Compute the Wilson score confidence interval (95% default) for a proportion."""
+    if total <= 0:
+        return {
+            "method": "wilson_95",
+            "low": 0.0,
+            "high": 0.0,
+            "n": 0,
+            "successes": 0,
+            "not_computed": False,
+        }
+    k = max(0, min(total, int(successes)))
+    p = k / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p + z2 / (2.0 * total)) / denom
+    half = (z / denom) * math.sqrt((p * (1.0 - p) + z2 / (4.0 * total)) / total)
+    low = max(0.0, round(center - half, 4))
+    high = min(1.0, round(center + half, 4))
+    return {
+        "method": "wilson_95",
+        "low": low,
+        "high": high,
+        "n": total,
+        "successes": k,
+        "not_computed": False,
+    }
 
 
 def classify_real_status(returncode: int) -> str:
@@ -79,6 +113,10 @@ class BenchmarkReport:
         if not self.results:
             return 0.0
         return sum(row.status == "passed" for row in self.results) / len(self.results)
+
+    def success_rate_ci_95(self) -> dict[str, Any]:
+        passed = sum(row.status == "passed" for row in self.results)
+        return wilson_score_interval(passed, len(self.results))
 
     def per_task_rates(self) -> dict[str, float]:
         rates: dict[str, float] = {}

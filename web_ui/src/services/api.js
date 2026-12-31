@@ -375,3 +375,91 @@ export async function sendPromptStream({
     }
   }
 }
+
+export function semanticSearchWorkspace(q, topK = 8, pathPrefix = '') {
+  const params = new URLSearchParams({ q, top_k: String(topK) });
+  if (pathPrefix) params.set('path_prefix', pathPrefix);
+  return requestJson(`/workspace/search?${params.toString()}`);
+}
+
+export function reindexSemanticSearch(force = false) {
+  return requestJson(`/workspace/search/reindex?force=${force ? 'true' : 'false'}`, {
+    method: 'POST',
+  });
+}
+
+export function fetchRepoHooks() {
+  return requestJson('/hooks');
+}
+
+export function saveRepoHooks(hooks) {
+  return requestJson('/hooks', {
+    method: 'PUT',
+    body: JSON.stringify({ hooks }),
+  });
+}
+
+export function fetchAnalytics() {
+  return requestJson('/analytics');
+}
+
+export function getSessionExportUrl(sessionId, format = 'html') {
+  const token = getAuthToken();
+  const params = new URLSearchParams({ format });
+  if (token) params.set('token', token);
+  return `${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}/export?${params.toString()}`;
+}
+
+export async function downloadSessionExport(sessionId, format = 'html') {
+  const res = await fetch(
+    `${API_BASE_URL}/sessions/${encodeURIComponent(sessionId)}/export?format=${encodeURIComponent(format)}`,
+    { headers: buildAuthHeaders() }
+  );
+  if (!res.ok) throw new Error(`Export failed (HTTP ${res.status})`);
+  const text = await res.text();
+  const ext = format === 'html' ? 'html' : format === 'json' ? 'json' : 'md';
+  const blob = new Blob([text], { type: res.headers.get('content-type') || 'text/plain' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `gow-${format}-${sessionId.slice(0, 12)}.${ext}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function fetchBackgroundJobs() {
+  return requestJson('/jobs');
+}
+
+export function createBackgroundJob(payload) {
+  return requestJson('/jobs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function cancelBackgroundJob(jobId) {
+  return requestJson(`/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+  });
+}
+
+export function deleteBackgroundJob(jobId) {
+  return requestJson(`/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function reviewPullRequestApi(payload = {}) {
+  return requestJson('/ci/review-pr', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function fetchAuthMe() {
+  return requestJson('/auth/me');
+}
+

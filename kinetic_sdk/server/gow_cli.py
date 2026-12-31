@@ -944,6 +944,178 @@ def run_cli(
             out_stream.write(json.dumps(lsp_res, ensure_ascii=False, indent=2) + "\n")
             return 0
 
+        if cmd == "mcp-serve":
+            from kinetic_sdk.server.mcp_expose import serve_gow_mcp_stdio
+
+            allow_write = "--allow-write" in pos[1:]
+            allow_shell = "--allow-shell" in pos[1:]
+            serve_gow_mcp_stdio(
+                ws_path,
+                allow_write=allow_write,
+                allow_shell=allow_shell,
+            )
+            return 0
+
+        if cmd == "search":
+            query = " ".join(pos[1:]).strip()
+            if not query:
+                err_stream.write("Usage: gow search <query>\n")
+                return 1
+            search_res = (
+                client._request_json(
+                    "GET", f"/workspace/search?q={urllib.parse.quote(query)}&top_k=8"
+                )
+                if client is not None
+                else _get_mgr().semantic_search(query, top_k=8)
+            )
+            if ns.json:
+                out_stream.write(json.dumps(search_res, ensure_ascii=False, indent=2) + "\n")
+            else:
+                hits = search_res.get("results") or []
+                if not hits:
+                    out_stream.write("No semantic matches found.\n")
+                for h in hits:
+                    out_stream.write(
+                        f"[{h.get('score')}] {h.get('path')}:{h.get('startLine')}-{h.get('endLine')} "
+                        f"({h.get('kind')} {h.get('symbol')})\n"
+                    )
+            return 0
+
+        if cmd == "analytics":
+            data = (
+                client._request_json("GET", "/analytics")
+                if client is not None
+                else _get_mgr().get_analytics()
+            )
+            if ns.json:
+                out_stream.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+            else:
+                s = data.get("summary") or {}
+                out_stream.write(
+                    f"Sessions: {s.get('totalSessions', 0)} | "
+                    f"Tokens: {s.get('totalTokens', 0):,} (cached {s.get('totalCachedTokens', 0):,}) | "
+                    f"Cost: ${float(s.get('totalCostUsd', 0.0)):.4f} | "
+                    f"Tools: {s.get('totalToolCalls', 0)} | "
+                    f"Subagents: {s.get('totalSubagentRuns', 0)}\n"
+                )
+            return 0
+
+        if cmd == "jobs":
+            jobs_data = (
+                client._request_json("GET", "/jobs")
+                if client is not None
+                else {"jobs": _get_mgr().list_background_jobs()}
+            )
+            if ns.json:
+                out_stream.write(json.dumps(jobs_data, ensure_ascii=False, indent=2) + "\n")
+            else:
+                jobs = jobs_data.get("jobs") or []
+                if not jobs:
+                    out_stream.write("(no background jobs)\n")
+                for j in jobs:
+                    branch_str = f"({j['branch']})" if j.get("branch") else ""
+                    out_stream.write(
+                        f"{j.get('id')} [{j.get('status')}] {j.get('title')} {branch_str}\n"
+                    )
+            return 0
+
+        if cmd == "bg":
+            job_prompt = " ".join(pos[1:]).strip()
+            if not job_prompt:
+                err_stream.write("Usage: gow bg <prompt>\n")
+                return 1
+            if client is not None:
+                job_res = client._request_json(
+                    "POST",
+                    "/jobs",
+                    {"prompt": job_prompt, "mode": ns.mode or "build", "useWorktree": True},
+                )
+            else:
+                local_mgr = _get_mgr()
+                created = local_mgr.enqueue_background_job(
+                    prompt=job_prompt,
+                    mode=ns.mode or "build",
+                    use_worktree=True,
+                    start_immediately=False,
+                )
+                job_res = asyncio.run(local_mgr._background_jobs.run_job_now(str(created["id"])))
+            if ns.json:
+                out_stream.write(json.dumps(job_res, ensure_ascii=False, indent=2) + "\n")
+            else:
+                out_stream.write(
+                    f"Job {job_res.get('id')} [{job_res.get('status')}]: {job_res.get('summary') or job_res.get('title')}\n"
+                )
+            return 0
+
+        if cmd == "review-pr":
+            base_ref = "HEAD~1"
+            pr_num: int | None = None
+            post_flag = False
+            use_llm = True
+            i = 1
+            while i < len(pos):
+                tok = pos[i]
+                if tok == "--base" and i + 1 < len(pos):
+                    base_ref = pos[i + 1]
+                    i += 2
+                elif tok == "--pr" and i + 1 < len(pos):
+                    pr_num = int(pos[i + 1])
+                    i += 2
+                elif tok == "--post":
+                    post_flag = True
+                    i += 1
+                elif tok == "--no-llm":
+                    use_llm = False
+                    i += 1
+                else:
+                    i += 1
+            rev = (
+                client._request_json(
+                    "POST",
+                    "/ci/review-pr",
+                    {
+                        "base": base_ref,
+                        "prNumber": pr_num,
+                        "postComment": post_flag,
+                        "useLlm": use_llm,
+                    },
+                )
+                if client is not None
+                else asyncio.run(
+                    _get_mgr().review_pr(
+                        base=base_ref,
+                        pr_number=pr_num,
+                        post_comment=post_flag,
+                        use_llm=use_llm,
+                    )
+                )
+            )
+            if ns.json:
+                out_stream.write(json.dumps(rev, ensure_ascii=False, indent=2) + "\n")
+            else:
+                out_stream.write(str(rev.get("markdown") or "") + "\n")
+            return 0
+
+        if cmd == "fix-ci":
+            log_text = ""
+            if len(pos) > 1 and Path(pos[1]).is_file():
+                log_text = Path(pos[1]).read_text(encoding="utf-8", errors="replace")
+            elif not in_stream.isatty():
+                log_text = in_stream.read()
+            if not log_text.strip():
+                err_stream.write("Usage: gow fix-ci <log_file> (or pipe CI log via stdin)\n")
+                return 1
+            fix_res = (
+                client._request_json("POST", "/ci/fix-ci", {"logText": log_text, "runAgent": True})
+                if client is not None
+                else asyncio.run(_get_mgr().fix_ci(log_text=log_text, run_agent=True))
+            )
+            if ns.json:
+                out_stream.write(json.dumps(fix_res, ensure_ascii=False, indent=2) + "\n")
+            else:
+                out_stream.write(str(fix_res.get("result") or fix_res.get("summary") or "") + "\n")
+            return 0
+
         # Check piped stdin for one-shot headless execution
         piped_text = ""
         try:

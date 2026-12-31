@@ -60,6 +60,8 @@ class ServerConfig:
         "http://127.0.0.1:8080",
     )
     auth_token: str | None = None
+    users_file: Path | None = None
+    rbac_users: tuple[dict[str, str], ...] = ()
     allow_terminal: bool = True
     extra_workspaces: tuple[Path, ...] = ()
     allow_workspace_switch: bool = False
@@ -69,6 +71,7 @@ class ServerConfig:
     approval_timeout_seconds: float = 300.0
     max_pty_sessions: int = 8
     pty_idle_timeout_seconds: float = 1800.0
+    max_background_jobs: int = 2
     block_private_urls: bool = False
     _explicit_state_dir: bool = field(default=False, init=False, repr=False)
     _initial_workspace_root: Path = field(init=False, repr=False)

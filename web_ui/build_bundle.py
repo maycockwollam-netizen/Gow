@@ -30,6 +30,7 @@ SOURCES = [
     UI_ROOT / "src/timeline.js",
     UI_ROOT / "src/workspace.js",
     UI_ROOT / "src/settings.js",
+    UI_ROOT / "src/palette.js",
     UI_ROOT / "src/app.js",
 ]
 OUT_FILE = UI_ROOT / "src/bundle.js"

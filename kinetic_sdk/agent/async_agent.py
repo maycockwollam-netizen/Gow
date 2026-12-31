@@ -106,6 +106,8 @@ from kinetic_sdk.agent.loop_steps import (
     drive_async,
     execute_tool_calls_parallel_step,
     execute_tool_calls_step,
+    finalize_task_outcome,
+    journal_approval_paused,
     record_usage_step,
     run_loop_step,
     tool_error_guidance_step,
@@ -142,11 +144,8 @@ from kinetic_sdk.agent.task import (
     ReplanningPolicy,
     TaskPlan,
     TaskPlanner,
-    TaskStatus,
-    TaskTransitionError,
     apply_tool_step_progress,
     create_task_plan_safe,
-    transition_task,
 )
 from kinetic_sdk.agent.verification import (
     check_structured as _check_structured_impl,
@@ -1219,49 +1218,13 @@ class AsyncAgent(AgentLoopCommon):
 
     def _journal_approval_paused(self) -> None:
         """Record the durable confirmation pause before raising to the caller."""
-        if self._journal_recorder is None or self._pending_confirmation is None:
-            return
-        call, _arguments, decision = self._pending_confirmation
-        self._journal_recorder.approval_requested(
-            call.name, reason=decision.reason or "requires confirmation"
-        )
+        journal_approval_paused(self)
 
     def _finalize_task_outcome(
         self, outcome: str, final_text: str | None = None
     ) -> None:
         """Transition the active task plan + journal on the run terminal path."""
-        if self.task_plan is not None:
-            if outcome == "completed":
-                try:
-                    self.task_plan = transition_task(
-                        self.task_plan, TaskStatus.COMPLETED, reason="run completed"
-                    )
-                except TaskTransitionError:
-                    self.task_plan = transition_task(
-                        self.task_plan, TaskStatus.FAILED,
-                        reason="steps incomplete at run end",
-                    )
-                    outcome = "failed"
-            else:
-                target = TaskStatus.CANCELLED if outcome == "cancelled" else TaskStatus.FAILED
-                self.task_plan = transition_task(self.task_plan, target, reason=outcome)
-        if self._journal_recorder is not None:
-            if outcome == "completed":
-                self._journal_recorder.task_completed(final_text)
-            elif outcome == "cancelled":
-                self._journal_recorder.task_cancelled()
-            else:
-                self._journal_recorder.task_failed(outcome)
-        kind = {
-            "completed": "task_completed",
-            "cancelled": "task_cancelled",
-        }.get(outcome, "task_failed")
-        try:
-            # Sync helper (this method is sync and called directly from the
-            # async run path); the engine is advisory and never blocks long.
-            self.exec_result = record_execution_feedback(self, kind=kind)
-        except Exception:  # noqa: BLE001 - feedback is advisory
-            logger.exception("Execution feedback failed")
+        finalize_task_outcome(self, outcome, final_text)
 
     def _supports_effort(self) -> bool:
         """Whether the bound client takes a per-request ``reasoning_effort``.

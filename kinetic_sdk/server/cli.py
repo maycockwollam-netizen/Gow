@@ -48,6 +48,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional Bearer token protecting /api/* routes (or set GOW_AUTH_TOKEN).",
     )
     parser.add_argument(
+        "--users-file",
+        default=os.environ.get("GOW_USERS_FILE") or None,
+        help="Optional JSON file mapping bearer tokens to user/role (admin|developer|viewer).",
+    )
+    parser.add_argument(
         "--disable-terminal",
         action="store_true",
         help="Disable POST /api/terminal endpoint.",
@@ -91,6 +96,7 @@ def main(argv: list[str] | None = None) -> None:
         static_dir=Path(args.static_dir) if args.static_dir else None,
         state_dir=Path(args.state_dir) if args.state_dir else None,
         auth_token=args.auth_token,
+        users_file=Path(args.users_file) if args.users_file else None,
         allow_terminal=not args.disable_terminal,
         extra_workspaces=tuple(Path(p) for p in args.extra_workspaces),
         allow_workspace_switch=bool(args.allow_workspace_switch),
@@ -100,9 +106,16 @@ def main(argv: list[str] | None = None) -> None:
     print(f"Gow Web Server starting at http://{config.host}:{config.port}")
     print(f"Workspace : {config.workspace_root}")
     print(f"Web UI    : {config.static_dir or '(API-only mode)'}")
-    print(f"Auth      : {'enabled' if config.auth_token else 'disabled (local)'}")
+    auth_mode = (
+        "RBAC + token"
+        if (config.users_file or os.environ.get("GOW_USERS_JSON"))
+        else ("enabled" if config.auth_token else "disabled (local)")
+    )
+    print(f"Auth      : {auth_mode}")
     print(f"Terminal  : {'enabled' if config.allow_terminal else 'disabled'}")
-    if config.host not in ("127.0.0.1", "localhost", "::1") and not config.auth_token:
+    if config.host not in ("127.0.0.1", "localhost", "::1") and not (
+        config.auth_token or config.users_file or os.environ.get("GOW_USERS_JSON")
+    ):
         import sys
 
         print(

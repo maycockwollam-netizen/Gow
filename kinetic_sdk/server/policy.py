@@ -10,7 +10,7 @@ from typing import Any
 
 from kinetic_sdk.security import PermissionDecision, PermissionPolicy
 
-READ_ONLY_TOOLS = frozenset({"file_editor", "glob", "grep", "git", "lsp"})
+READ_ONLY_TOOLS = frozenset({"file_editor", "glob", "grep", "git", "lsp", "semantic_search"})
 MUTATING_GIT_ACTIONS = frozenset({"add", "commit", "push", "pull", "checkout", "branch"})
 
 _HIGH_RISK_SHELL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (

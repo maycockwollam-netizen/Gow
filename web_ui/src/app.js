@@ -425,6 +425,12 @@ import {
                   if (typeof p.summary === 'string') target.summary = p.summary;
                   if (Array.isArray(p.steps)) target.steps = p.steps;
                 }
+              } else if (evType === 'agent.model_fallback') {
+                toast(`Fallback model: ${p.fromModel || '?'} → ${p.toModel || '?'}`);
+              } else if (evType === 'hook.executed') {
+                if (p.blocked) {
+                  toast(`Hook ${p.hookId || 'repo'} chặn ${p.toolName || 'tool'}`);
+                }
               } else if (evType === 'verification.completed') {
                 if (p.gateStatus) s.gateStatus = p.gateStatus;
                 if (p.item) {
@@ -1080,6 +1086,27 @@ import {
           } catch (err) {
             toast(`Lỗi tạo nhánh: ${err.message}`);
           }
+          return;
+        }
+        if (e.target.closest('#diff-view-toggle')) {
+          state.diffSplitMode = !state.diffSplitMode;
+          renderWorkspacePanel();
+          return;
+        }
+        const commentBtn = e.target.closest('.diff-comment-btn');
+        if (commentBtn) {
+          const fpath = commentBtn.getAttribute('data-diff-comment-file') || '';
+          const snippet = commentBtn.getAttribute('data-diff-comment-line') || '';
+          if (fpath) attachFile(fpath);
+          const prefix = snippet
+            ? `Review @${fpath} (dòng \`${snippet}\`): `
+            : `Review thay đổi trong @${fpath}: `;
+          const inp = $('prompt-input');
+          if (inp) {
+            inp.value = inp.value ? `${inp.value}\n${prefix}` : prefix;
+            inp.focus();
+          }
+          toast(`Đã gắn nhận xét cho ${fpath}`);
           return;
         }
         const prBtn = e.target.closest('#git-pr-btn');
@@ -2051,11 +2078,15 @@ import {
         }
       });
 
+      $('open-palette-btn')?.addEventListener('click', () => openCommandPalette());
       document.addEventListener('keydown', (e) => {
         if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
           e.preventDefault();
-          openCmdk($('cmdk-modal').classList.contains('hidden'));
+          const ov = document.getElementById('gow-pro-overlay');
+          if (ov && !ov.classList.contains('hidden')) closeProOverlay();
+          else openCommandPalette();
         } else if (e.key === 'Escape') {
+          closeProOverlay();
           openCmdk(false);
           openSettings(false);
           closeMenus();

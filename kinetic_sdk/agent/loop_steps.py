@@ -24,10 +24,16 @@ from typing import Any, Callable, Generator, Mapping, TypeVar
 from kinetic_sdk.agent.checkpoint import checkpoint_runtime_state
 from kinetic_sdk.agent.checkpoint_store import CheckpointRecord
 from kinetic_sdk.agent.effort import Effort, EffortContext
+from kinetic_sdk.agent.engine_integration import record_execution_feedback
 from kinetic_sdk.agent.execution import enforce_parallel_thread_safety
 from kinetic_sdk.agent.orchestrator import budget_check
 from kinetic_sdk.agent.structured import DEFAULT_STRUCTURED_RETRIES, OUTPUT_SCHEMA_TOOL
-from kinetic_sdk.agent.task import StepStatus
+from kinetic_sdk.agent.task import (
+    StepStatus,
+    TaskStatus,
+    TaskTransitionError,
+    transition_task,
+)
 from kinetic_sdk.context import assemble_request, validate_state
 from kinetic_sdk.hooks import HookContext, HookPoint
 from kinetic_sdk.llm import LLMResponse, ToolCall
@@ -56,6 +62,8 @@ __all__ = [
     "drive_async",
     "execute_tool_calls_parallel_step",
     "execute_tool_calls_step",
+    "finalize_task_outcome",
+    "journal_approval_paused",
     "record_usage_step",
     "run_loop_step",
     "tool_error_guidance_step",
@@ -699,4 +707,55 @@ def write_task_checkpoint(agent: Any) -> tuple[str, dict[str, Any]] | None:
             "agent.checkpoint_failed",
             {"error": redact_secrets(f"{type(exc).__name__}: {exc}")},
         )
+
+
+def journal_approval_paused(agent: Any) -> None:
+    """Record the durable confirmation pause before raising to the caller."""
+    if agent._journal_recorder is None or agent._pending_confirmation is None:
+        return
+    call, _arguments, decision = agent._pending_confirmation
+    agent._journal_recorder.approval_requested(
+        call.name,
+        reason=decision.reason or "requires confirmation",
+    )
+
+
+def finalize_task_outcome(
+    agent: Any, outcome: str, final_text: str | None = None
+) -> None:
+    """Transition the active task plan, journal, and execution feedback on run end."""
+    if agent.task_plan is not None:
+        if outcome == "completed":
+            try:
+                agent.task_plan = transition_task(
+                    agent.task_plan, TaskStatus.COMPLETED, reason="run completed"
+                )
+            except TaskTransitionError:
+                agent.task_plan = transition_task(
+                    agent.task_plan,
+                    TaskStatus.FAILED,
+                    reason="steps incomplete at run end",
+                )
+                outcome = "failed"
+        else:
+            target = (
+                TaskStatus.CANCELLED if outcome == "cancelled" else TaskStatus.FAILED
+            )
+            agent.task_plan = transition_task(agent.task_plan, target, reason=outcome)
+    if agent._journal_recorder is not None:
+        if outcome == "completed":
+            agent._journal_recorder.task_completed(final_text)
+        elif outcome == "cancelled":
+            agent._journal_recorder.task_cancelled()
+        else:
+            agent._journal_recorder.task_failed(outcome)
+    kind = {
+        "completed": "task_completed",
+        "cancelled": "task_cancelled",
+    }.get(outcome, "task_failed")
+    try:
+        agent.exec_result = record_execution_feedback(agent, kind=kind)
+    except Exception:  # noqa: BLE001 - feedback is advisory
+        logger.exception("Execution feedback failed")
+
 

@@ -368,6 +368,39 @@
                 </div>
                 <input type="checkbox" data-sfield="promptCaching" ${d.promptCaching !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
               </div>
+              <div class="flex items-center justify-between gap-2 border-t border-line pt-3">
+                <div>
+                  <div class="font-medium text-ink">Semantic Code Search (AST + FTS5 + Cosine)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Bật công cụ semantic_search giúp agent tìm code theo ngữ nghĩa trên toàn repo.</div>
+                </div>
+                <input type="checkbox" data-sfield="semanticSearchEnabled" ${d.semanticSearchEnabled !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+              </div>
+              <div class="flex items-center justify-between gap-2 border-t border-line pt-3">
+                <div>
+                  <div class="font-medium text-ink">Repo Lifecycle Hooks (.gow/hooks.json)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Chạy tự động shell hooks PreToolUse / PostToolUse / OnTurnEnd khai báo trong repo.</div>
+                </div>
+                <input type="checkbox" data-sfield="hooksEnabled" ${d.hooksEnabled !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+              </div>
+              <div class="space-y-2 border-t border-line pt-3">
+                <div class="flex items-center justify-between gap-2">
+                  <div>
+                    <div class="font-medium text-ink">Model Fallback Chain (Failover tự động)</div>
+                    <div class="text-[11px] text-inkMuted mt-0.5">Tự chuyển sang model dự phòng khi gặp 429 Rate Limit / 5xx / timeout.</div>
+                  </div>
+                  <input type="checkbox" data-sfield="enableFallbackChain" ${d.enableFallbackChain !== false ? 'checked' : ''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
+                </div>
+                ${d.enableFallbackChain !== false ? `<div class="grid gap-2.5 sm:grid-cols-3">
+                  <label class="space-y-1 sm:col-span-2">
+                    <span class="text-[10.5px] text-inkMuted">Fallback Models (phân tách dấu phẩy)</span>
+                    <input type="text" data-sfield="fallbackModels" value="${esc(d.fallbackModels || '')}" placeholder="gpt-4o-mini, gemini-2.5-flash" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                  </label>
+                  <label class="space-y-1">
+                    <span class="text-[10.5px] text-inkMuted">Retries / model</span>
+                    <input type="number" min="0" max="5" data-sfield="retryMaxAttempts" value="${esc(d.retryMaxAttempts ?? 1)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                  </label>
+                </div>` : ''}
+              </div>
             </div>
             <div class="rounded-xl border border-line bg-panel p-3.5 space-y-2.5">
               <div class="flex items-center justify-between gap-2">

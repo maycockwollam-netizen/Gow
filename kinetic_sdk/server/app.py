@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import time
 from collections import defaultdict
@@ -21,11 +20,17 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from kinetic_sdk import __version__
+from kinetic_sdk.server.auth import (
+    AuthIdentity,
+    RBACAuthenticator,
+    UserTokenRecord,
+    load_rbac_users,
+)
 from kinetic_sdk.server.code_intel import build_repo_map
 from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.github_pr import (
@@ -172,6 +177,31 @@ class RewindRequest(BaseModel):
     mode: str = Field("rewind", pattern="^(rewind|fork)$")
 
 
+class HooksUpdateRequest(BaseModel):
+    hooks: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class BackgroundJobRequest(BaseModel):
+    prompt: str = Field(..., min_length=1)
+    title: str = ""
+    mode: str = "build"
+    useWorktree: bool = True
+    autoPr: bool = False
+
+
+class CiReviewPrRequest(BaseModel):
+    base: str = "HEAD~1"
+    prNumber: int | None = None
+    diffText: str | None = None
+    postComment: bool = False
+    useLlm: bool = True
+
+
+class CiFixRequest(BaseModel):
+    logText: str = Field(..., min_length=1)
+    runAgent: bool = True
+
+
 def _extract_request_token(request: Request) -> str:
     auth_header = request.headers.get("authorization") or ""
     if auth_header.lower().startswith("bearer "):
@@ -223,6 +253,19 @@ def create_app(
     )
     mcp_manager = MCPManager()
 
+    rbac_records: list[UserTokenRecord] = load_rbac_users(users_file=cfg.users_file)
+    for item in cfg.rbac_users:
+        tok = str(item.get("token") or "").strip()
+        if tok:
+            rbac_records.append(
+                UserTokenRecord(
+                    user=str(item.get("user") or "user"),
+                    role=str(item.get("role") or "developer"),
+                    token=tok,
+                )
+            )
+    authenticator = RBACAuthenticator(auth_token=cfg.auth_token, users=rbac_records)
+
     app = FastAPI(
         title="Gow — Kinetic Agent Web Server",
         version=__version__,
@@ -253,17 +296,34 @@ def create_app(
     app.state.settings_store = settings_store
     app.state.session_manager = sessions
     app.state.mcp_manager = mcp_manager
+    app.state.authenticator = authenticator
     app.state.active_ptys = 0
     auth_failures: dict[str, list[float]] = defaultdict(list)
 
-    def require_auth(request: Request) -> None:
-        if not cfg.auth_token:
-            return
+    def _resolve_identity(request: Request, min_role: str = "viewer") -> AuthIdentity:
         supplied = _extract_request_token(request)
-        if not supplied or not hmac.compare_digest(supplied, cfg.auth_token):
+        ident = authenticator.verify(supplied)
+        if ident is None:
             raise HTTPException(status_code=401, detail="Authentication required")
+        if not ident.has_role(min_role):
+            raise HTTPException(
+                status_code=403,
+                detail=f"Role '{ident.role}' lacks required permission '{min_role}'",
+            )
+        return ident
+
+    def require_auth(request: Request) -> AuthIdentity:
+        return _resolve_identity(request, "viewer")
+
+    def require_developer(request: Request) -> AuthIdentity:
+        return _resolve_identity(request, "developer")
+
+    def require_admin(request: Request) -> AuthIdentity:
+        return _resolve_identity(request, "admin")
 
     auth_dep = [Depends(require_auth)]
+    dev_dep = [Depends(require_developer)]
+    admin_dep = [Depends(require_admin)]
 
     # --- Health & Auth -------------------------------------------------
 
@@ -278,13 +338,14 @@ def create_app(
             "litellmInstalled": _litellm_available(),
             "llmConfigured": sessions.is_live_llm_configured(),
             "mode": "live" if sessions.is_live_llm_configured() else "demo",
-            "authRequired": bool(cfg.auth_token),
+            "authRequired": authenticator.enabled,
+            "rbacEnabled": bool(rbac_records),
             "terminalEnabled": cfg.allow_terminal,
         }
 
     @app.post("/api/auth/verify")
     async def verify_auth(req: AuthVerifyRequest, request: Request) -> dict[str, Any]:
-        if not cfg.auth_token:
+        if not authenticator.enabled:
             return {"ok": True, "authRequired": False}
         client_ip = request.client.host if request.client else "unknown"
         now = time.monotonic()
@@ -297,11 +358,24 @@ def create_app(
                 status_code=429,
                 detail="Too many failed authentication attempts; try again later",
             )
-        if not req.token or not hmac.compare_digest(req.token, cfg.auth_token):
+        ident = authenticator.verify(req.token)
+        if ident is None:
             auth_failures[client_ip].append(now)
             raise HTTPException(status_code=401, detail="Invalid token")
         auth_failures.pop(client_ip, None)
-        return {"ok": True, "authRequired": True}
+        resp: dict[str, Any] = {"ok": True, "authRequired": True}
+        if rbac_records:
+            resp["user"] = ident.user
+            resp["role"] = ident.role
+        return resp
+
+    @app.get("/api/auth/me", dependencies=auth_dep)
+    async def auth_me(ident: AuthIdentity = Depends(require_auth)) -> dict[str, Any]:
+        return ident.to_public_dict()
+
+    @app.get("/api/auth/users", dependencies=admin_dep)
+    async def auth_users() -> dict[str, Any]:
+        return {"users": authenticator.list_public_users()}
 
     # --- Workspace -----------------------------------------------------
 
@@ -317,7 +391,7 @@ def create_app(
             ],
         }
 
-    @app.post("/api/workspaces/switch", dependencies=auth_dep)
+    @app.post("/api/workspaces/switch", dependencies=admin_dep)
     async def switch_workspace_route(req: WorkspaceSwitchRequest) -> dict[str, Any]:
         try:
             info = await asyncio.to_thread(sessions.switch_workspace, req.path)
@@ -451,7 +525,7 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.post("/api/terminal", dependencies=auth_dep)
+    @app.post("/api/terminal", dependencies=dev_dep)
     async def terminal_exec(req: TerminalRequest) -> dict[str, Any]:
         if not cfg.allow_terminal:
             raise HTTPException(
@@ -477,7 +551,7 @@ def create_app(
         if not _is_ws_origin_allowed(ws, cfg.cors_origins):
             await ws.close(code=1008, reason="Origin not allowed")
             return
-        if cfg.auth_token:
+        if authenticator.enabled:
             supplied = (ws.query_params.get("token") or "").strip()
             if not supplied:
                 auth_header = ws.headers.get("authorization") or ""
@@ -487,7 +561,8 @@ def create_app(
                 supplied = (ws.headers.get("x-gow-token") or "").strip()
             if not supplied:
                 supplied = (ws.cookies.get("gow_token") or "").strip()
-            if not supplied or not hmac.compare_digest(supplied, cfg.auth_token):
+            ident = authenticator.verify(supplied)
+            if ident is None or not ident.has_role("developer"):
                 await ws.close(code=1008, reason="Authentication required")
                 return
         if app.state.active_ptys >= cfg.max_pty_sessions:
@@ -595,7 +670,7 @@ def create_app(
     async def get_settings() -> dict[str, Any]:
         return sessions.settings_store.get_public()
 
-    @app.put("/api/settings", dependencies=auth_dep)
+    @app.put("/api/settings", dependencies=admin_dep)
     async def put_settings(payload: dict[str, Any]) -> dict[str, Any]:
         updated = sessions.settings_store.update(payload)
         return {
@@ -851,6 +926,112 @@ def create_app(
     @app.delete("/api/sessions/{session_id}/worktree", dependencies=auth_dep)
     async def delete_worktree(session_id: str) -> dict[str, Any]:
         return await asyncio.to_thread(sessions.cleanup_session_worktree, session_id)
+
+    # --- Semantic Code Search ------------------------------------------
+
+    @app.get("/api/workspace/search", dependencies=auth_dep)
+    async def workspace_semantic_search(
+        q: str = Query(..., min_length=1),
+        top_k: int = Query(default=8, ge=1, le=30),
+        path_prefix: str = Query(default=""),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            sessions.semantic_search, q, top_k=top_k, path_prefix=path_prefix
+        )
+
+    @app.post("/api/workspace/search/reindex", dependencies=dev_dep)
+    async def workspace_semantic_reindex(force: bool = Query(default=False)) -> dict[str, Any]:
+        return await asyncio.to_thread(sessions.reindex_semantic_search, force=force)
+
+    # --- Repo Lifecycle Hooks (.gow/hooks.json) ------------------------
+
+    @app.get("/api/hooks", dependencies=auth_dep)
+    async def get_hooks() -> dict[str, Any]:
+        return {"hooks": await asyncio.to_thread(sessions.get_repo_hooks)}
+
+    @app.put("/api/hooks", dependencies=admin_dep)
+    async def put_hooks(req: HooksUpdateRequest) -> dict[str, Any]:
+        saved = await asyncio.to_thread(sessions.update_repo_hooks, req.hooks)
+        return {"ok": True, "hooks": saved}
+
+    # --- Analytics & Session Replay Export -----------------------------
+
+    @app.get("/api/analytics", dependencies=auth_dep)
+    async def get_analytics() -> dict[str, Any]:
+        return await asyncio.to_thread(sessions.get_analytics)
+
+    @app.get("/api/sessions/{session_id}/export", dependencies=auth_dep)
+    async def export_session_route(
+        session_id: str,
+        format: str = Query(default="markdown", pattern="^(markdown|md|html|replay|json)$"),
+    ) -> Response:
+        try:
+            content, media_type, filename = await asyncio.to_thread(
+                sessions.export_session, session_id, fmt=format
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return Response(
+            content=content,
+            media_type=media_type,
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+
+    # --- Background Autonomous Jobs (Parallel Worktrees) ---------------
+
+    @app.get("/api/jobs", dependencies=auth_dep)
+    async def list_jobs() -> dict[str, Any]:
+        return {"jobs": await asyncio.to_thread(sessions.list_background_jobs)}
+
+    @app.post("/api/jobs", dependencies=dev_dep)
+    async def create_job(req: BackgroundJobRequest) -> dict[str, Any]:
+        try:
+            job = sessions.enqueue_background_job(
+                prompt=req.prompt,
+                title=req.title,
+                mode=req.mode,
+                use_worktree=req.useWorktree,
+                auto_pr=req.autoPr,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return job
+
+    @app.get("/api/jobs/{job_id}", dependencies=auth_dep)
+    async def get_job(job_id: str) -> dict[str, Any]:
+        job = await asyncio.to_thread(sessions.get_background_job, job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job
+
+    @app.post("/api/jobs/{job_id}/cancel", dependencies=dev_dep)
+    async def cancel_job(job_id: str) -> dict[str, Any]:
+        job = sessions.cancel_background_job(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job not found")
+        return job
+
+    @app.delete("/api/jobs/{job_id}", dependencies=dev_dep)
+    async def delete_job(job_id: str) -> dict[str, Any]:
+        if not sessions.delete_background_job(job_id):
+            raise HTTPException(status_code=404, detail="Job not found")
+        return {"deleted": True, "id": job_id}
+
+    # --- Headless CI / PR Review Bot -----------------------------------
+
+    @app.post("/api/ci/review-pr", dependencies=dev_dep)
+    async def ci_review_pr(req: CiReviewPrRequest) -> dict[str, Any]:
+        return await sessions.review_pr(
+            base=req.base,
+            pr_number=req.prNumber,
+            diff_text=req.diffText,
+            post_comment=req.postComment,
+            use_llm=req.useLlm,
+        )
+
+    @app.post("/api/ci/fix-ci", dependencies=dev_dep)
+    async def ci_fix_failure(req: CiFixRequest) -> dict[str, Any]:
+        return await sessions.fix_ci(log_text=req.logText, run_agent=req.runAgent)
 
     # --- Static Frontend (gow-web-ui) ----------------------------------
 

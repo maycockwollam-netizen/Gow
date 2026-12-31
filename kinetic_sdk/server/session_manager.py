@@ -36,12 +36,19 @@ from kinetic_sdk.security import (
     JSONLAuditLogger,
     redact_secrets,
 )
+from kinetic_sdk.server.analytics import (
+    compute_workspace_analytics,
+    export_session_html_replay,
+    export_session_markdown,
+)
+from kinetic_sdk.server.background_jobs import BackgroundJobManager
 from kinetic_sdk.server.browser_tool import BrowserVerifyTool
 from kinetic_sdk.server.checkpoints import (
     capture_workspace_tree,
     cleanup_checkpoint_fallback,
     restore_workspace_tree,
 )
+from kinetic_sdk.server.ci_bot import build_ci_fix_prompt, review_pull_request
 from kinetic_sdk.server.code_intel import (
     build_repo_map,
     format_diagnostics_for_agent,
@@ -51,6 +58,7 @@ from kinetic_sdk.server.config import ServerConfig
 from kinetic_sdk.server.integrations_notifier import IntegrationNotifier
 from kinetic_sdk.server.lsp_client import LSPManager, LSPTool
 from kinetic_sdk.server.mcp_manager import MCPManager, validate_remote_http_url
+from kinetic_sdk.server.model_fallback import AsyncFallbackLLMClient
 from kinetic_sdk.server.policy import (
     MUTATING_GIT_ACTIONS,
     READ_ONLY_TOOLS,
@@ -62,9 +70,20 @@ from kinetic_sdk.server.policy import (
     classify_tool_risk,
     extract_plan_steps,
 )
+from kinetic_sdk.server.repo_hooks import (
+    load_repo_hooks,
+    register_repo_hooks,
+    save_repo_hooks,
+)
 from kinetic_sdk.server.runtime_manager import RuntimeManager
+from kinetic_sdk.server.semantic_search import SemanticCodeIndex, SemanticSearchTool
 from kinetic_sdk.server.session_store import SqliteSessionStore
 from kinetic_sdk.server.settings_store import SettingsStore
+from kinetic_sdk.server.subagent_profiles import (
+    load_merged_subagent_specs,
+    parse_tools_allowlist,
+    serialize_subagent_profiles,
+)
 from kinetic_sdk.server.workspace_ops import (
     PathTraversalError,
     get_file_diff,
@@ -87,7 +106,6 @@ from kinetic_sdk.subagent import (
     SpawnBudget,
     SubagentSpec,
     async_agent_id_for,
-    load_subagent_specs,
 )
 from kinetic_sdk.terminal import TerminalTool
 from kinetic_sdk.testing import MockLLMClient, text_response, tool_response
@@ -377,6 +395,16 @@ class SessionManager:
         self._lsp_manager = LSPManager(
             self.config.workspace_root,
             allow_spawn=self.config.allow_terminal,
+        )
+        self._semantic_index = SemanticCodeIndex(
+            self.config.workspace_root,
+            db_path=self._state_dir / "code_index.db",
+        )
+        self._background_jobs = BackgroundJobManager(
+            workspace_root=self.config.workspace_root,
+            db_path=self._state_dir / "jobs.db",
+            runner=self._execute_background_job,
+            max_concurrent=self.config.max_background_jobs,
         )
         self._mcp_manager = MCPManager()
         self._memory: JsonFileMemory | None = None
@@ -862,6 +890,15 @@ class SessionManager:
             self._lsp_manager = LSPManager(
                 candidate, allow_spawn=self.config.allow_terminal
             )
+            self._semantic_index = SemanticCodeIndex(
+                candidate, db_path=new_state / "code_index.db"
+            )
+            self._background_jobs = BackgroundJobManager(
+                workspace_root=candidate,
+                db_path=new_state / "jobs.db",
+                runner=self._execute_background_job,
+                max_concurrent=self.config.max_background_jobs,
+            )
             with self._lock:
                 self._sessions.clear()
             self._load_sessions()
@@ -873,9 +910,187 @@ class SessionManager:
             self._lsp_manager = LSPManager(
                 candidate, allow_spawn=self.config.allow_terminal
             )
+            self._semantic_index = SemanticCodeIndex(
+                candidate, db_path=self._state_dir / "code_index.db"
+            )
+            self._background_jobs = BackgroundJobManager(
+                workspace_root=candidate,
+                db_path=self._state_dir / "jobs.db",
+                runner=self._execute_background_job,
+                max_concurrent=self.config.max_background_jobs,
+            )
         return get_workspace_info(candidate)
 
-    # --- LSP & artifacts helpers ---------------------------------------
+    # --- LSP, semantic search, hooks, analytics & jobs -----------------
+
+    def semantic_search(
+        self, query: str, *, top_k: int = 8, path_prefix: str = ""
+    ) -> dict[str, Any]:
+        hits = self._semantic_index.search(
+            query, top_k=top_k, path_prefix=path_prefix
+        )
+        return {"query": query, "count": len(hits), "results": hits}
+
+    def reindex_semantic_search(self, *, force: bool = False) -> dict[str, Any]:
+        stats = self._semantic_index.reindex(force=force)
+        return {"ok": True, **stats}
+
+    def get_repo_hooks(self) -> list[dict[str, Any]]:
+        return [h.to_dict() for h in load_repo_hooks(self.config.workspace_root)]
+
+    def update_repo_hooks(self, hooks_payload: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        saved = save_repo_hooks(self.config.workspace_root, hooks_payload)
+        return [h.to_dict() for h in saved]
+
+    def get_analytics(self) -> dict[str, Any]:
+        self._sync_external_db_changes()
+        with self._lock:
+            sessions_full = [rec.to_dict() for rec in self._sessions.values()]
+        return compute_workspace_analytics(sessions_full)
+
+    def export_session(self, session_id: str, *, fmt: str = "markdown") -> tuple[str, str, str]:
+        """Return ``(content, media_type, filename)`` for markdown/html/json export."""
+        rec = self.get_session(session_id)
+        if rec is None:
+            raise KeyError(f"Session {session_id!r} not found")
+        detail = rec.to_dict()
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "_", session_id)[:40] or "session"
+        norm = (fmt or "markdown").strip().lower()
+        if norm in ("html", "replay"):
+            return (
+                export_session_html_replay(detail),
+                "text/html; charset=utf-8",
+                f"gow-replay-{safe_id}.html",
+            )
+        if norm == "json":
+            return (
+                json.dumps(detail, ensure_ascii=False, indent=2) + "\n",
+                "application/json; charset=utf-8",
+                f"gow-session-{safe_id}.json",
+            )
+        return (
+            export_session_markdown(detail),
+            "text/markdown; charset=utf-8",
+            f"gow-session-{safe_id}.md",
+        )
+
+    async def _execute_background_job(
+        self, job: dict[str, Any], run_dir: Path
+    ) -> dict[str, Any]:
+        """Autonomous runner invoked by :class:`BackgroundJobManager`."""
+        sess = self.create_session(title=f"[BG] {job['title'][:48]}")
+        sid = sess.id
+        final_chunks: list[str] = []
+        async for chunk in self.stream_prompt(
+            sid,
+            prompt=str(job["prompt"]),
+            mode=str(job.get("mode") or "build"),
+            policy="auto",
+        ):
+            if chunk.startswith("data: "):
+                try:
+                    ev = json.loads(chunk[6:])
+                    if ev.get("type") == "agent.completed":
+                        final_chunks.append(str(ev.get("payload", {}).get("text") or ""))
+                except json.JSONDecodeError:
+                    pass
+        rec = self.get_session(sid)
+        summary = final_chunks[-1] if final_chunks else "Background job finished."
+        return {
+            "sessionId": sid,
+            "summary": summary,
+            "tokens": int(rec.tokens if rec is not None else 0),
+            "costUsd": float(rec.cost if rec is not None else 0.0),
+            "runDir": str(run_dir),
+        }
+
+    def list_background_jobs(self) -> list[dict[str, Any]]:
+        return self._background_jobs.list_jobs()
+
+    def get_background_job(self, job_id: str) -> dict[str, Any] | None:
+        return self._background_jobs.get_job(job_id)
+
+    def enqueue_background_job(
+        self,
+        *,
+        prompt: str,
+        title: str = "",
+        mode: str = "build",
+        use_worktree: bool = True,
+        auto_pr: bool = False,
+        start_immediately: bool = True,
+    ) -> dict[str, Any]:
+        return self._background_jobs.enqueue(
+            prompt=prompt,
+            title=title,
+            mode=mode,
+            use_worktree=use_worktree,
+            auto_pr=auto_pr,
+            start_immediately=start_immediately,
+        )
+
+    def cancel_background_job(self, job_id: str) -> dict[str, Any] | None:
+        return self._background_jobs.cancel_job(job_id)
+
+    def delete_background_job(self, job_id: str) -> bool:
+        return self._background_jobs.delete_job(job_id)
+
+    async def review_pr(
+        self,
+        *,
+        base: str = "HEAD~1",
+        pr_number: int | None = None,
+        diff_text: str | None = None,
+        post_comment: bool = False,
+        use_llm: bool = True,
+    ) -> dict[str, Any]:
+        async def _llm_review(review_prompt: str) -> str:
+            llm, _model, _demo, _k, _b = self._build_llm(review_prompt, "review", None)
+            if isinstance(llm, AsyncLLMClient):
+                resp = await llm.chat([{"role": "user", "content": review_prompt}])
+            else:
+                resp = await asyncio.to_thread(
+                    llm.chat, [{"role": "user", "content": review_prompt}]
+                )
+            return str(resp.content or "")
+
+        return await review_pull_request(
+            self.config.workspace_root,
+            base=base,
+            pr_number=pr_number,
+            diff_text=diff_text,
+            post_comment=post_comment,
+            llm_reviewer=_llm_review if use_llm else None,
+        )
+
+    async def fix_ci(
+        self,
+        *,
+        log_text: str,
+        run_agent: bool = True,
+    ) -> dict[str, Any]:
+        prompt, summary = build_ci_fix_prompt(log_text)
+        if not run_agent:
+            return {"summary": summary, "prompt": prompt, "ran": False}
+        sess = self.create_session(title="[CI] Auto-Fix")
+        sid = sess.id
+        final_text = ""
+        async for chunk in self.stream_prompt(
+            sid, prompt=prompt, mode="build", policy="auto"
+        ):
+            if chunk.startswith("data: "):
+                try:
+                    ev = json.loads(chunk[6:])
+                    if ev.get("type") == "agent.completed":
+                        final_text = str(ev.get("payload", {}).get("text") or "")
+                except json.JSONDecodeError:
+                    pass
+        return {
+            "sessionId": sid,
+            "summary": summary,
+            "result": final_text,
+            "ran": True,
+        }
 
     def lsp_status(self) -> dict[str, Any]:
         return self._lsp_manager.status()
@@ -1195,7 +1410,12 @@ class SessionManager:
     # --- LLM + Agent factory -------------------------------------------
 
     def _build_llm(
-        self, prompt: str, mode: str, model_override: str | None
+        self,
+        prompt: str,
+        mode: str,
+        model_override: str | None,
+        *,
+        on_fallback: Callable[[dict[str, Any]], None] | None = None,
     ) -> tuple[AsyncLLMClient | LLMClient, str, bool, str | None, str | None]:
         model, api_key, api_base = self.settings_store.resolve_llm_config(model_override)
         if api_base:
@@ -1204,23 +1424,74 @@ class SessionManager:
             )
             if url_err is not None:
                 raise ValueError(f"Blocked LLM baseUrl: {url_err}")
+
+        settings = self.settings_store.get_raw().get("settings", {})
+        enable_fb = bool(settings.get("enableFallbackChain", True))
+        raw_fb = str(settings.get("fallbackModels") or "").strip()
+        fb_models = [m.strip() for m in raw_fb.split(",") if m.strip() and m.strip() != model]
+        try:
+            max_retries = max(0, min(5, int(settings.get("retryMaxAttempts", 1))))
+        except (TypeError, ValueError):
+            max_retries = 1
+
         if self._llm_factory is not None:
-            return self._llm_factory(model, api_key, api_base), model, False, api_key, api_base
+            primary = self._llm_factory(model, api_key, api_base)
+            if enable_fb and fb_models and isinstance(primary, AsyncLLMClient):
+                chain: list[tuple[str, AsyncLLMClient]] = [(model, primary)]
+                for fb_m in fb_models[:4]:
+                    fm, fk, fb = self.settings_store.resolve_llm_config_for_model(fb_m)
+                    cand = self._llm_factory(fm, fk, fb)
+                    if isinstance(cand, AsyncLLMClient):
+                        chain.append((fm, cand))
+                if len(chain) > 1:
+                    return (
+                        AsyncFallbackLLMClient(
+                            chain,
+                            max_retries_per_model=max_retries,
+                            on_fallback=on_fallback,
+                        ),
+                        model,
+                        False,
+                        api_key,
+                        api_base,
+                    )
+            return primary, model, False, api_key, api_base
 
         has_credentials = bool(api_key or model.startswith("ollama/") or api_base)
         if has_credentials and _litellm_available():
             from kinetic_sdk.llm import AsyncLiteLLMClient
 
-            prompt_cache = bool(
-                self.settings_store.get_raw().get("settings", {}).get("promptCaching", True)
+            prompt_cache = bool(settings.get("promptCaching", True))
+            primary_client: AsyncLLMClient = AsyncLiteLLMClient(
+                model=model,
+                api_key=api_key,
+                api_base=api_base,
+                prompt_cache=prompt_cache,
             )
+            if enable_fb and fb_models:
+                chain = [(model, primary_client)]
+                for fb_m in fb_models[:4]:
+                    fm, fk, fb = self.settings_store.resolve_llm_config_for_model(fb_m)
+                    if fk or fm.startswith("ollama/") or fb:
+                        chain.append(
+                            (
+                                fm,
+                                AsyncLiteLLMClient(
+                                    model=fm,
+                                    api_key=fk,
+                                    api_base=fb,
+                                    prompt_cache=prompt_cache,
+                                ),
+                            )
+                        )
+                if len(chain) > 1:
+                    primary_client = AsyncFallbackLLMClient(
+                        chain,
+                        max_retries_per_model=max_retries,
+                        on_fallback=on_fallback,
+                    )
             return (
-                AsyncLiteLLMClient(
-                    model=model,
-                    api_key=api_key,
-                    api_base=api_base,
-                    prompt_cache=prompt_cache,
-                ),
+                primary_client,
                 model,
                 False,
                 api_key,
@@ -1296,6 +1567,13 @@ class SessionManager:
             LSPTool(lsp_mgr),
             GitTool(workdir=ws.root_path, secrets=secret_registry),
         ]
+        if bool(raw_bundle.get("settings", {}).get("semanticSearchEnabled", True)):
+            sem_idx = (
+                self._semantic_index
+                if ws_root_path == self.config.workspace_root.resolve()
+                else SemanticCodeIndex(ws_root_path, db_path=ws_root_path / ".gow" / "code_index.db")
+            )
+            tools.append(SemanticSearchTool(sem_idx))
         if memory_provider is not None:
             tools.append(MemoryTool(memory_provider))
         if mode == "build":
@@ -1374,75 +1652,19 @@ class SessionManager:
 
     @staticmethod
     def _parse_tools_allowlist(raw_tools: Any) -> tuple[str, ...]:
-        if isinstance(raw_tools, str):
-            return tuple(t.strip() for t in raw_tools.split(",") if t.strip())
-        if isinstance(raw_tools, (list, tuple, set)):
-            return tuple(str(t).strip() for t in raw_tools if str(t).strip())
-        return ()
+        return parse_tools_allowlist(raw_tools)
 
     def _load_subagent_specs(
         self, raw_bundle: dict[str, Any], workspace_root: Path
     ) -> list[SubagentSpec]:
         """Merge Settings subagents with ``.gow/agents/*.md`` repo profiles."""
-        by_name: dict[str, SubagentSpec] = {}
-        agents_dir = workspace_root / ".gow" / "agents"
-        if agents_dir.is_dir():
-            try:
-                for name, spec in load_subagent_specs(agents_dir).items():
-                    by_name[name] = spec
-            except Exception as exc:  # noqa: BLE001 - best-effort repo agent load
-                logger.warning("Failed to load .gow/agents profiles: %s", exc)
-        for sa in raw_bundle.get("subagents", []):
-            if not isinstance(sa, dict) or not sa.get("name"):
-                continue
-            name = str(sa["name"]).strip()
-            if not sa.get("enabled", True):
-                by_name.pop(name, None)
-                continue
-            try:
-                by_name[name] = SubagentSpec(
-                    name=name,
-                    description=str(sa.get("description") or f"Subagent {name}"),
-                    system_prompt=str(sa.get("prompt") or f"You are {name}."),
-                    model=str(sa.get("model") or "").strip() or None,
-                    tools=self._parse_tools_allowlist(sa.get("tools")),
-                )
-            except Exception as exc:  # noqa: BLE001 - skip malformed user entry
-                logger.warning("Skipping invalid subagent %r: %s", name, exc)
-        return list(by_name.values())
+        return load_merged_subagent_specs(raw_bundle, workspace_root)
 
     def list_subagent_profiles(self) -> list[dict[str, Any]]:
         """Return merged subagent profiles (settings + ``.gow/agents/*.md``) for UI/API."""
-        raw_bundle = self.settings_store.get_raw()
-        repo_names: set[str] = set()
-        agents_dir = self.config.workspace_root / ".gow" / "agents"
-        if agents_dir.is_dir():
-            try:
-                repo_names = set(load_subagent_specs(agents_dir).keys())
-            except Exception:  # noqa: BLE001
-                repo_names = set()
-        settings_names = {
-            str(sa.get("name") or "").strip()
-            for sa in raw_bundle.get("subagents", [])
-            if isinstance(sa, dict)
-        }
-        specs = self._load_subagent_specs(raw_bundle, self.config.workspace_root)
-        return [
-            {
-                "name": sp.name,
-                "model": sp.model or "",
-                "description": sp.description,
-                "prompt": sp.system_prompt,
-                "tools": list(sp.tools),
-                "source": (
-                    "repo"
-                    if sp.name in repo_names and sp.name not in settings_names
-                    else "settings"
-                ),
-                "enabled": True,
-            }
-            for sp in specs
-        ]
+        return serialize_subagent_profiles(
+            self.settings_store.get_raw(), self.config.workspace_root
+        )
 
     def _build_system_prompt(
         self,
@@ -1468,7 +1690,7 @@ class SessionManager:
             base += "\nCurrent mode: REVIEW. Inspect code and report bugs, risks, and concrete suggestions without editing."
         if files:
             base += "\nAttached workspace files for context: " + ", ".join(files)
-        for doc_name in ("AGENTS.md", "CLAUDE.md"):
+        for doc_name in ("GOW.md", "AGENTS.md", "CLAUDE.md"):
             doc_path = ws_root / doc_name
             if doc_path.is_file():
                 try:
@@ -1626,7 +1848,10 @@ class SessionManager:
 
         try:
             llm, resolved_model, is_demo, resolved_key, resolved_base = self._build_llm(
-                prompt, effective_mode, model
+                prompt,
+                effective_mode,
+                model,
+                on_fallback=lambda info: push("agent.model_fallback", info),
             )
         except Exception as exc:
             push("agent.error", {"error": str(exc)})
@@ -2167,6 +2392,13 @@ class SessionManager:
         hooks.register(HookPoint.BEFORE_TOOL_CALL, before_tool_hook)
         hooks.register(HookPoint.AFTER_TOOL_CALL, after_tool_hook)
         hooks.register(HookPoint.ON_PERMISSION_CHECK, permission_hook)  # type: ignore[arg-type]
+        if bool(settings.get("hooksEnabled", True)):
+            register_repo_hooks(
+                hooks,
+                active_ws_root,
+                extra_env=self.settings_store.get_runtime_env(),
+                on_event=lambda info: push("hook.executed", info),
+            )
 
         def on_bus_event(ev: Event) -> None:
             nonlocal assistant_added
