@@ -2962,3 +2962,253 @@ def test_github_pr_workflow_draft_create_testgate_and_cli(
     rc2 = run_cli(["-w", str(tmp_path), "lsp", "status"], stdin=io.StringIO(""), stdout=out_lsp, stderr=io.StringIO())
     assert rc2 == 0 and json.loads(out_lsp.getvalue())["fallbackMode"] == "ast_regex"
 
+
+def test_async_subagent_enforces_spec_tools_and_clones_batch_tool(tmp_path: Path) -> None:
+    from kinetic_sdk.agent import AsyncAgent
+    from kinetic_sdk.files import GlobTool
+    from kinetic_sdk.security import PermissivePolicy
+    from kinetic_sdk.subagent import (
+        AsyncDelegateBatchTool,
+        AsyncDelegateTool,
+        SpawnBudget,
+        SubagentSpec,
+        spawn_async_subagent,
+    )
+    from kinetic_sdk.terminal import TerminalTool
+    from kinetic_sdk.workspace import LocalWorkspace
+
+    ws = LocalWorkspace(tmp_path)
+    readonly_spec = SubagentSpec(
+        name="readonly",
+        system_prompt="Only glob.",
+        tools=("glob",),
+    )
+    nested_spec = SubagentSpec(
+        name="coordinator",
+        system_prompt="Can batch.",
+        tools=("glob", "delegate_batch"),
+    )
+    budget = SpawnBudget(max_total_tool_calls=20)
+    del_tool = AsyncDelegateTool([readonly_spec, nested_spec], budget=budget)
+    batch_tool = AsyncDelegateBatchTool([readonly_spec, nested_spec], budget=budget)
+    parent = AsyncAgent(
+        llm=MockLLMClient([]),
+        tools=[GlobTool(ws), TerminalTool(ws.root_path), del_tool, batch_tool],
+        permission_policy=PermissivePolicy(),
+    )
+    del_tool.bind(parent)
+    batch_tool.bind(parent)
+
+    child_ro = spawn_async_subagent(parent, readonly_spec, budget)
+    assert set(child_ro._tools.keys()) == {"glob"}
+
+    child_coord = spawn_async_subagent(parent, nested_spec, budget)
+    assert set(child_coord._tools.keys()) == {"glob", "delegate_batch"}
+    cloned_batch = child_coord._tools["delegate_batch"]
+    assert isinstance(cloned_batch, AsyncDelegateBatchTool)
+    assert cloned_batch is not batch_tool
+    assert cloned_batch._parent is child_coord
+
+
+def test_async_subagent_resumable_and_cancel_propagation() -> None:
+    from kinetic_sdk.agent import AsyncAgent
+    from kinetic_sdk.security import PermissivePolicy
+    from kinetic_sdk.subagent import (
+        AsyncDelegateTool,
+        SpawnBudget,
+        SubagentSpec,
+        run_async_subagent,
+    )
+
+    seen_message_counts: list[int] = []
+
+    class _CountingMock(MockLLMClient):
+        def chat(self, messages: Any, tools: Any = None, system: Any = None, **kwargs: Any) -> Any:
+            seen_message_counts.append(len(messages))
+            return super().chat(messages, tools=tools, system=system, **kwargs)
+
+    spec = SubagentSpec(name="researcher", system_prompt="Research cleanly.")
+    budget = SpawnBudget(max_total_tool_calls=20)
+    turn_mocks = [
+        _CountingMock([text_response("Turn 1 findings")]),
+        _CountingMock([text_response("Turn 2 follow-up")]),
+    ]
+    del_tool = AsyncDelegateTool(
+        [spec],
+        budget=budget,
+        llm_factory=lambda _m: turn_mocks.pop(0),
+    )
+    parent = AsyncAgent(
+        llm=MockLLMClient([]),
+        tools=[del_tool],
+        permission_policy=PermissivePolicy(),
+    )
+    del_tool.bind(parent)
+
+    async def exercise_resume() -> None:
+        r1 = await del_tool.execute_async(subagent_name="researcher", task_prompt="First question")
+        assert not r1.is_error and isinstance(r1.output, dict)
+        aid = r1.output["agent_id"]
+        assert r1.output["resumed"] is False
+
+        r2 = await del_tool.execute_async(
+            subagent_name="researcher",
+            task_prompt="Follow-up question",
+            resume_agent_id=aid,
+        )
+        assert not r2.is_error and isinstance(r2.output, dict)
+        assert r2.output["agent_id"] == aid
+        assert r2.output["resumed"] is True
+        # Second turn receives prior conversation history (3 messages: u1, a1, u2)
+        assert seen_message_counts == [1, 3]
+
+        bad = await del_tool.execute_async(
+            subagent_name="researcher",
+            task_prompt="Nope",
+            resume_agent_id="nonexistent_id",
+        )
+        assert bad.is_error is True
+
+        # Cancel propagation 1: pre-cancelled parent short-circuits before calling child LLM
+        slow_parent = AsyncAgent(
+            llm=MockLLMClient([]),
+            tools=[],
+            permission_policy=PermissivePolicy(),
+        )
+        slow_parent.cancel()
+        res_cancel = await run_async_subagent(
+            slow_parent,
+            spec,
+            "should cancel",
+            SpawnBudget(max_total_tool_calls=5),
+            llm_factory=lambda _m: MockLLMClient([text_response("should not run")]),
+        )
+        assert res_cancel.final_message == ""
+        assert res_cancel.error == "cancelled by parent"
+
+        # Cancel propagation 2: parent.cancel() during an active child tool loop stops child
+        live_parent = AsyncAgent(
+            llm=MockLLMClient([]),
+            tools=[],
+            permission_policy=PermissivePolicy(),
+        )
+        child_turn_1_seen = asyncio.Event()
+
+        class _MidFlightCancelLLM(MockLLMClient):
+            def chat(self, messages: Any, tools: Any = None, system: Any = None, **kwargs: Any) -> Any:
+                child_turn_1_seen.set()
+                live_parent.cancel()
+                return tool_response(call_id="noop_1", name="nonexistent", arguments={})
+
+        res_mid = await run_async_subagent(
+            live_parent,
+            spec,
+            "cancel mid-flight",
+            SpawnBudget(max_total_tool_calls=5),
+            llm_factory=lambda _m: _MidFlightCancelLLM([]),
+        )
+        assert child_turn_1_seen.is_set()
+        assert res_mid.final_message == ""
+
+    asyncio.run(exercise_resume())
+
+
+def test_server_subagent_stream_isolation_nested_steps_repo_profiles_and_budgets(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("fastapi")
+    from kinetic_sdk.server import create_app
+    from kinetic_sdk.server.session_manager import _StreamingMockLLMClient
+
+    _init_git_repo(tmp_path)
+    (tmp_path / "hello.py").write_text("print('hi')\n", encoding="utf-8")
+
+    # Repo-defined subagent profile under .gow/agents/*.md
+    agents_dir = tmp_path / ".gow" / "agents"
+    agents_dir.mkdir(parents=True, exist_ok=True)
+    (agents_dir / "security-auditor.md").write_text(
+        "---\n"
+        "name: security-auditor\n"
+        "description: Audits security risks\n"
+        "tools: glob, grep\n"
+        "---\n\n"
+        "You are a strict read-only security auditor.\n",
+        encoding="utf-8",
+    )
+
+    call_idx = [0]
+
+    def factory(_m: str, _k: str | None, _b: str | None) -> MockLLMClient:
+        call_idx[0] += 1
+        if call_idx[0] == 1:
+            # Parent delegates to @researcher, then gives parent-only final answer
+            return _StreamingMockLLMClient(
+                [
+                    tool_response(
+                        call_id="del_1",
+                        name="delegate",
+                        arguments={
+                            "subagent_name": "researcher",
+                            "task_prompt": "List python files",
+                        },
+                    ),
+                    text_response("PARENT_FINAL_ANSWER"),
+                ]
+            )
+        # Child @researcher runs glob and streams child-only text
+        return _StreamingMockLLMClient(
+            [
+                tool_response(call_id="c_glob", name="glob", arguments={"pattern": "*.py"}),
+                text_response("CHILD_STREAM_ONLY_TEXT"),
+            ]
+        )
+
+    app = create_app(ServerConfig(workspace_root=tmp_path, static_dir=tmp_path), llm_factory=factory)
+
+    async def exercise() -> None:
+        # 1. /api/subagents exposes repo profile + 4 default presets with tools allowlists
+        st, _, body = await _asgi_request(app, "GET", "/api/subagents")
+        assert st == 200
+        profiles = json.loads(body)["subagents"]
+        by_name = {p["name"]: p for p in profiles}
+        assert "security-auditor" in by_name
+        assert by_name["security-auditor"]["source"] == "repo"
+        assert by_name["security-auditor"]["tools"] == ["glob", "grep"]
+        assert "researcher" in by_name and "run_shell" not in by_name["researcher"]["tools"]
+        assert {"researcher", "coder", "reviewer", "tester"}.issubset(by_name.keys())
+
+        # 2. Live delegation isolates child text & child tool calls from parent timeline
+        st, _, s_body = await _asgi_request(app, "POST", "/api/sessions", json_body={"title": "SA"})
+        sid = json.loads(s_body)["id"]
+        st, _, sse_body = await _asgi_request(
+            app,
+            "POST",
+            f"/api/sessions/{sid}/events",
+            json_body={"prompt": "delegate check", "mode": "build", "policy": "auto"},
+        )
+        assert st == 200
+        frames = _parse_sse_frames(sse_body)
+
+        # Child text MUST NOT leak into parent assistant message
+        done_frames = [f for f in frames if f["type"] == "agent.done"]
+        assert done_frames
+        assert "PARENT_FINAL_ANSWER" in done_frames[0]["payload"]["finalText"]
+        assert "CHILD_STREAM_ONLY_TEXT" not in done_frames[0]["payload"]["finalText"]
+
+        # Child glob step recorded inside @researcher card via subagent.step, NOT top-level tool.started
+        top_tools = [f["payload"]["tool"] for f in frames if f["type"] == "tool.started"]
+        assert "delegate" in top_tools
+        assert "glob" not in top_tools
+
+        step_frames = [f for f in frames if f["type"] == "subagent.step"]
+        assert step_frames and any("Glob" in st_line for st_line in step_frames[-1]["payload"]["steps"])
+
+        fin_frames = [f for f in frames if f["type"] == "subagent.finished"]
+        assert fin_frames
+        assert fin_frames[0]["payload"]["status"] == "done"
+        assert fin_frames[0]["payload"]["ms"] >= 1
+        assert "CHILD_STREAM_ONLY_TEXT" in fin_frames[0]["payload"]["summary"]
+
+    asyncio.run(exercise())
+
+

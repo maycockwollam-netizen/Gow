@@ -409,19 +409,36 @@
             <div class="rounded-xl border border-line bg-panel p-4 space-y-3">
               <div class="flex items-center justify-between gap-2">
                 <div>
-                  <div class="font-medium text-ink">Subagents (DelegateTool)</div>
-                  <div class="text-[11px] text-inkMuted mt-0.5">Khai báo các agent con để agent chính ủy quyền tác vụ.</div>
+                  <div class="font-medium text-ink">Subagents (DelegateTool &amp; .gow/agents/*.md)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Khai báo agent con, giới hạn tool allowlist, ngân sách và hỗ trợ tiếp tục phiên (resume).</div>
                 </div>
                 <input type="checkbox" data-sfield="subagentsEnabled" ${d.subagentsEnabled?'checked':''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
               </div>
               ${d.subagentsEnabled ? `
+              <div class="grid gap-2.5 border-t border-line pt-3 sm:grid-cols-3">
+                <label class="block space-y-1">
+                  <span class="text-[10.5px] text-inkMuted">Timeout (giây)</span>
+                  <input type="number" data-sfield="subagentTimeoutSeconds" value="${esc(d.subagentTimeoutSeconds ?? 120)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+                <label class="block space-y-1">
+                  <span class="text-[10.5px] text-inkMuted">Max tool calls</span>
+                  <input type="number" data-sfield="subagentMaxToolCalls" value="${esc(d.subagentMaxToolCalls ?? 60)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+                <label class="block space-y-1">
+                  <span class="text-[10.5px] text-inkMuted">Max cost (USD)</span>
+                  <input type="text" data-sfield="subagentMaxCostUsd" value="${esc(d.subagentMaxCostUsd ?? '1.00')}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+              </div>
               <div class="space-y-2 border-t border-line pt-3">
                 ${state.subagents.map((sa, i) => `
                   <div class="flex items-start justify-between gap-2 rounded-lg border border-line bg-elevated p-2.5">
                     <div class="min-w-0 flex-1">
                       <div class="flex flex-wrap items-center gap-1.5">
                         <span class="font-mono text-xs font-semibold text-ink">@${esc(sa.name)}</span>
-                        <span class="rounded bg-panel border border-line px-1.5 py-0.5 font-mono text-[10px] text-inkMuted">${esc(sa.model)}</span>
+                        <span class="rounded bg-panel border border-line px-1.5 py-0.5 font-mono text-[10px] text-inkMuted">${esc(sa.model || 'inherit')}</span>
+                        ${Array.isArray(sa.tools) && sa.tools.length
+                          ? `<span class="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9.5px] text-sky-300" title="Tool allowlist">${esc(sa.tools.join(', '))}</span>`
+                          : '<span class="rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[9.5px] text-inkFaint">all tools</span>'}
                       </div>
                       <p class="mt-1 text-[11px] leading-snug text-inkMuted">${esc(sa.description)}</p>
                     </div>
@@ -433,9 +450,10 @@
                 ${state.showAddSubagent ? `
                   <div class="space-y-2 rounded-lg border border-lineStrong bg-elevated p-3">
                     <div class="grid gap-2 sm:grid-cols-2">
-                      <input id="new-sa-name" type="text" placeholder="Tên (vd: reviewer)" class="rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                      <input id="new-sa-name" type="text" placeholder="Tên (vd: auditor)" class="rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
                       <input id="new-sa-model" type="text" placeholder="Model (vd: gpt-4o-mini)" class="rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
                     </div>
+                    <input id="new-sa-tools" type="text" placeholder="Tools allowlist (vd: glob, grep, file_editor, lsp — để trống = tất cả)" class="w-full rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
                     <input id="new-sa-desc" type="text" placeholder="Mô tả vai trò ngắn gọn" class="w-full rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 text-xs text-ink placeholder-inkFaint focus:outline-none" />
                     <textarea id="new-sa-prompt" rows="2" placeholder="System prompt cho subagent..." class="w-full resize-none rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 text-xs text-ink placeholder-inkFaint focus:outline-none"></textarea>
                     <div class="flex justify-end gap-2">

@@ -105,6 +105,7 @@ from kinetic_sdk.subagent.manifest import (
     SUBAGENT_NAME_PATTERN,
     SubagentSpec,
     load_subagent_spec,
+    load_subagent_specs,
 )
 from kinetic_sdk.subagent.orchestrator import (
     OrchestrationResult,
@@ -190,6 +191,7 @@ __all__ = [
     "SubagentTimeoutError",
     "TokenExceededError",
     "load_subagent_spec",
+    "load_subagent_specs",
     "map_reduce_async_subagents",
     "spawn_async_subagent_pool",
     "SUBAGENT_MAX_NAME_LENGTH",

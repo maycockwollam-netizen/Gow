@@ -85,16 +85,18 @@ class AsyncDelegateTool(Tool):
         self._failure_policy = failure_policy
         self._timeout = timeout
         self._parent: AsyncAgent | None = None
+        self._sessions: dict[str, tuple[str, Any]] = {}
 
         catalogue = "\n".join(
             f"- {spec.name}: {spec.description or '(no description)'}"
+            + (f" [tools: {', '.join(spec.tools)}]" if spec.tools else "")
             for spec in sorted(self._specs.values(), key=lambda s: s.name)
         )
         self.description = (
             "Delegate a self-contained task to a registered sub-agent. The "
-            "sub-agent inherits your tools and permissions, starts from a "
-            "fresh context with its own system prompt, and returns only its "
-            "final message — everything it needs must fit in task_prompt. "
+            "sub-agent starts from a fresh context with its own system prompt "
+            "(or resumes an earlier sub-agent turn when resume_agent_id is passed) "
+            "and returns its final message plus its agent_id. "
             f"Available sub-agents:\n{catalogue}"
         )
         self.parameters = {
@@ -109,8 +111,16 @@ class AsyncDelegateTool(Tool):
                     "type": "string",
                     "description": (
                         "Complete, self-contained instructions for the "
-                        "sub-agent (file paths, decisions, constraints — the "
-                        "sub-agent sees nothing else from your context)."
+                        "sub-agent (file paths, decisions, constraints — or "
+                        "follow-up instructions when resuming via resume_agent_id)."
+                    ),
+                },
+                "resume_agent_id": {
+                    "type": "string",
+                    "description": (
+                        "Optional agent_id returned by a previous delegate call "
+                        "for the same subagent_name to continue its conversation "
+                        "without re-reading context from scratch."
                     ),
                 },
             },
@@ -162,14 +172,12 @@ class AsyncDelegateTool(Tool):
         )
 
     async def execute_async(  # type: ignore[override]
-        self, subagent_name: str, task_prompt: str
+        self,
+        subagent_name: str,
+        task_prompt: str,
+        resume_agent_id: str | None = None,
     ) -> ToolResult:
-        """Spawn the named sub-agent and await its run on *task_prompt*.
-
-        Every failure mode maps to an error :class:`ToolResult`; nothing
-        raises into the parent's loop. The output carries ONLY the child's
-        final message (secret-redacted) plus its audit id.
-        """
+        """Spawn (or resume) the named sub-agent and await its run on *task_prompt*."""
         if self._parent is None:
             return ToolResult(
                 error=(
@@ -183,6 +191,25 @@ class AsyncDelegateTool(Tool):
             return ToolResult(
                 error=f"Unknown sub-agent {subagent_name!r}. Registered: {available}"
             )
+        resume_state: Any = None
+        clean_resume_id: str | None = None
+        if resume_agent_id:
+            cand_id = str(resume_agent_id).strip()
+            saved = self._sessions.get(cand_id)
+            if saved is None:
+                return ToolResult(
+                    error=f"Cannot resume unknown sub-agent id {cand_id!r}"
+                )
+            saved_spec_name, saved_state = saved
+            if saved_spec_name != spec.name:
+                return ToolResult(
+                    error=(
+                        f"Sub-agent id {cand_id!r} belongs to {saved_spec_name!r}, "
+                        f"not {spec.name!r}"
+                    )
+                )
+            resume_state = saved_state
+            clean_resume_id = cand_id
         try:
             result: DelegationResult = await run_async_subagent(
                 self._parent,
@@ -192,6 +219,9 @@ class AsyncDelegateTool(Tool):
                 max_consecutive_repeats=self._max_consecutive_repeats,
                 llm_factory=self._llm_factory,
                 timeout=self._timeout,
+                resume_state=resume_state,
+                resume_agent_id=clean_resume_id,
+                session_sink=self._sessions,
             )
         except (BudgetExceededError, RepetitionLimitError) as exc:
             logger.warning("Delegation to %r blocked: %s", spec.name, exc)
@@ -202,6 +232,7 @@ class AsyncDelegateTool(Tool):
         output: dict[str, Any] = {
             "subagent": spec.name,
             "agent_id": result.agent_id,
+            "resumed": clean_resume_id is not None,
             "status": result.status.value,
             # Redacted before entering the parent's context: the sub-agent's
             # final message (and structured data) may quote secrets it handled.

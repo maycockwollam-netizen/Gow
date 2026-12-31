@@ -1207,6 +1207,7 @@
       "SubagentTimeoutError",
       "TokenExceededError",
       "load_subagent_spec",
+      "load_subagent_specs",
       "map_reduce_async_subagents",
       "spawn_async_subagent_pool",
       "SUBAGENT_MAX_NAME_LENGTH",

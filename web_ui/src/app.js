@@ -381,20 +381,48 @@ import {
               } else if (evType === 'agent.plan_created' && Array.isArray(p.plan)) {
                 s.plan = p.plan;
               } else if (evType === 'subagent.spawned' && p.id) {
-                if (!s.items.some((x) => x.id === p.id)) {
+                const existing = s.items.find((x) => x.id === p.id);
+                if (existing) {
+                  Object.assign(existing, {
+                    status: p.status || 'running',
+                    task: p.task || existing.task,
+                    model: p.model || existing.model,
+                    resumed: Boolean(p.resumed),
+                    open: true,
+                  });
+                  if (Array.isArray(p.steps)) existing.steps = p.steps;
+                } else {
                   s.items.push({
                     id: p.id,
+                    agentId: p.agentId || '',
                     kind: 'subagent',
                     name: p.name || 'subagent',
+                    model: p.model || '',
                     task: p.task || '',
+                    tools: Array.isArray(p.tools) ? p.tools : [],
+                    resumed: Boolean(p.resumed),
                     status: p.status || 'running',
+                    ms: p.ms || 0,
+                    tokens: p.tokens || 0,
+                    cost: p.cost || 0,
+                    summary: p.summary || '',
+                    open: true,
                     steps: Array.isArray(p.steps) ? p.steps : [],
                   });
+                }
+              } else if (evType === 'subagent.step' && p.id) {
+                const target = s.items.find((x) => x.id === p.id);
+                if (target && Array.isArray(p.steps)) {
+                  target.steps = p.steps;
                 }
               } else if (evType === 'subagent.finished' && p.id) {
                 const target = s.items.find((x) => x.id === p.id);
                 if (target) {
                   target.status = p.status || 'done';
+                  if (typeof p.ms === 'number') target.ms = p.ms;
+                  if (typeof p.tokens === 'number') target.tokens = p.tokens;
+                  if (typeof p.cost === 'number') target.cost = p.cost;
+                  if (typeof p.summary === 'string') target.summary = p.summary;
                   if (Array.isArray(p.steps)) target.steps = p.steps;
                 }
               } else if (evType === 'verification.completed') {
@@ -1782,10 +1810,12 @@ import {
         if (e.target.closest('#confirm-sa-btn')) {
           const name = ($('new-sa-name').value || '').trim().replace(/^@/, '');
           const model = ($('new-sa-model').value || '').trim() || state.model;
+          const rawTools = ($('new-sa-tools')?.value || '').trim();
+          const tools = rawTools ? rawTools.split(',').map((t) => t.trim()).filter(Boolean) : [];
           const desc = ($('new-sa-desc').value || '').trim() || 'Subagent chuyên biệt.';
           const prompt = ($('new-sa-prompt').value || '').trim();
           if (!name) { toast('Nhập tên subagent nhé'); return; }
-          state.subagents.push({ name, model, description: desc, prompt, enabled: true });
+          state.subagents.push({ name, model, tools, description: desc, prompt, enabled: true });
           state.showAddSubagent = false;
           renderSettingsBody();
           persistSettingsBundle(true);

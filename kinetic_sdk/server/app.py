@@ -629,6 +629,10 @@ def create_app(
     async def get_skills() -> dict[str, Any]:
         return {"skills": await asyncio.to_thread(sessions.list_skills)}
 
+    @app.get("/api/subagents", dependencies=auth_dep)
+    async def get_subagents() -> dict[str, Any]:
+        return {"subagents": await asyncio.to_thread(sessions.list_subagent_profiles)}
+
     @app.post("/api/skills/upload-zip", dependencies=auth_dep)
     async def upload_skill_zip(req: SkillZipUploadRequest) -> dict[str, Any]:
         try:

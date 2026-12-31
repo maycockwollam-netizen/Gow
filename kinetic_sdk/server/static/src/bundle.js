@@ -659,6 +659,9 @@ async function sendPromptStream({
           maxVerificationRetries: 2,
           maxIterations: 20,
           maxBudgetUsd: '2.00',
+          subagentTimeoutSeconds: 120,
+          subagentMaxToolCalls: 60,
+          subagentMaxCostUsd: '1.00',
           runtimeMode: 'local',
           worktreeBase: 'main',
           worktreePrefix: 'gow/',
@@ -670,15 +673,33 @@ async function sendPromptStream({
           {
             name: 'researcher',
             model: 'gemini-2.5-flash',
-            description: 'Phân tích, tổng hợp thông tin chi tiết và lập kế hoạch.',
-            prompt: 'Bạn là subagent chuyên phân tích và tổng hợp. Trả lời ngắn gọn, có cấu trúc.',
+            description: 'Phân tích, tổng hợp thông tin chi tiết và lập kế hoạch (read-only).',
+            prompt: 'Bạn là subagent chuyên phân tích và tổng hợp (chỉ đọc). Trả lời ngắn gọn, có cấu trúc.',
+            tools: ['glob', 'grep', 'file_editor', 'lsp', 'web_fetch'],
             enabled: true,
           },
           {
             name: 'coder',
             model: 'claude-3.7-sonnet',
-            description: 'Viết code, sửa lỗi và giải thích kỹ thuật.',
+            description: 'Viết code, sửa lỗi và áp dụng patch sạch.',
             prompt: 'Bạn là subagent chuyên lập trình. Đưa ra code sạch và chạy được.',
+            tools: ['glob', 'grep', 'file_editor', 'apply_patch', 'lsp', 'run_shell', 'git'],
+            enabled: true,
+          },
+          {
+            name: 'reviewer',
+            model: 'gpt-4o',
+            description: 'Rà soát diff, tìm bug, lỗ hổng bảo mật và đề xuất sửa (read-only).',
+            prompt: 'Bạn là subagent code reviewer khắt khe. Chỉ ra bug, edge case và rủi ro bảo mật.',
+            tools: ['glob', 'grep', 'file_editor', 'lsp', 'git'],
+            enabled: true,
+          },
+          {
+            name: 'tester',
+            model: 'gpt-4o-mini',
+            description: 'Viết test, chạy pytest/ruff và kiểm tra giao diện bằng browser_verify.',
+            prompt: 'Bạn là subagent QA/Tester. Viết test tái hiện lỗi và xác minh kết quả.',
+            tools: ['glob', 'grep', 'file_editor', 'run_shell', 'browser_verify', 'lsp'],
             enabled: true,
           },
         ],
@@ -1136,12 +1157,41 @@ async function sendPromptStream({
         }
 
         if (it.kind === 'subagent') {
-          return `<div class="ml-1.5 border-l border-lineStrong pl-3 py-0.5 space-y-1">
-            <div class="flex items-center justify-between text-xs gap-2">
-              <span class="font-mono text-neutral-200 truncate">@${esc(it.name)} <span class="text-inkFaint font-sans">· ${esc(it.task)}</span></span>
-              <span class="font-mono text-[10.5px] text-inkFaint shrink-0">${esc(it.status)}</span>
-            </div>
-            <div class="space-y-0.5 text-xs text-inkMuted">${it.steps.map((st) => `<div>— ${esc(st)}</div>`).join('')}</div>
+          const isRunning = it.status === 'running';
+          const isBad = ['error', 'timed_out', 'cancelled', 'budget_exceeded', 'repetition_limit'].includes(String(it.status || ''));
+          const dot = isRunning
+            ? '<span class="h-1.5 w-1.5 rounded-full bg-amber-400 pulse-dot shrink-0"></span>'
+            : isBad
+            ? '<span class="h-1.5 w-1.5 rounded-full bg-rose-400 shrink-0"></span>'
+            : '<span class="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"></span>';
+          const isOpen = it.open !== false;
+          const metaParts = [];
+          if (it.ms) metaParts.push(`${it.ms}ms`);
+          if (it.tokens) metaParts.push(`${Number(it.tokens).toLocaleString()} tok`);
+          if (it.cost) metaParts.push(`$${Number(it.cost).toFixed(4)}`);
+          return `<div class="rounded-xl border border-line bg-elevated/70 px-3 py-2 space-y-1.5">
+            <button type="button" data-toggle="${esc(it.id)}" data-open="${isOpen ? 'true' : 'false'}" class="row-trigger flex w-full items-center justify-between gap-2 text-left text-xs">
+              <div class="flex items-center gap-2 min-w-0">
+                ${dot}
+                <span class="font-mono font-semibold text-neutral-100 shrink-0">@${esc(it.name)}</span>
+                ${it.model ? `<span class="rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[9.5px] text-inkMuted shrink-0">${esc(it.model)}</span>` : ''}
+                ${it.resumed ? '<span class="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9.5px] text-sky-300 shrink-0">resumed</span>' : ''}
+                <span class="text-inkMuted truncate">${esc(it.task || '')}</span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0 font-mono text-[10px]">
+                ${metaParts.length ? `<span class="text-inkFaint hidden sm:inline">${esc(metaParts.join(' · '))}</span>` : ''}
+                <span class="${isRunning ? 'text-amber-300' : isBad ? 'text-rose-300' : 'text-emerald-300'}">${esc(it.status || 'running')}</span>
+                <i data-lucide="${isOpen ? 'chevron-down' : 'chevron-right'}" class="row-chevron h-3.5 w-3.5 text-inkFaint"></i>
+              </div>
+            </button>
+            ${
+              isOpen
+                ? `<div class="ml-1.5 border-l border-lineStrong pl-3 space-y-1 text-[11.5px] font-mono text-inkMuted">
+                    ${Array.isArray(it.tools) && it.tools.length ? `<div class="text-[10px] text-inkFaint">tools: ${esc(it.tools.join(', '))}</div>` : ''}
+                    ${(it.steps || []).map((st) => `<div class="truncate">${esc(st)}</div>`).join('')}
+                  </div>`
+                : ''
+            }
           </div>`;
         }
 
@@ -2221,19 +2271,36 @@ async function sendPromptStream({
             <div class="rounded-xl border border-line bg-panel p-4 space-y-3">
               <div class="flex items-center justify-between gap-2">
                 <div>
-                  <div class="font-medium text-ink">Subagents (DelegateTool)</div>
-                  <div class="text-[11px] text-inkMuted mt-0.5">Khai báo các agent con để agent chính ủy quyền tác vụ.</div>
+                  <div class="font-medium text-ink">Subagents (DelegateTool &amp; .gow/agents/*.md)</div>
+                  <div class="text-[11px] text-inkMuted mt-0.5">Khai báo agent con, giới hạn tool allowlist, ngân sách và hỗ trợ tiếp tục phiên (resume).</div>
                 </div>
                 <input type="checkbox" data-sfield="subagentsEnabled" ${d.subagentsEnabled?'checked':''} class="h-4 w-4 shrink-0 accent-white cursor-pointer" />
               </div>
               ${d.subagentsEnabled ? `
+              <div class="grid gap-2.5 border-t border-line pt-3 sm:grid-cols-3">
+                <label class="block space-y-1">
+                  <span class="text-[10.5px] text-inkMuted">Timeout (giây)</span>
+                  <input type="number" data-sfield="subagentTimeoutSeconds" value="${esc(d.subagentTimeoutSeconds ?? 120)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+                <label class="block space-y-1">
+                  <span class="text-[10.5px] text-inkMuted">Max tool calls</span>
+                  <input type="number" data-sfield="subagentMaxToolCalls" value="${esc(d.subagentMaxToolCalls ?? 60)}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+                <label class="block space-y-1">
+                  <span class="text-[10.5px] text-inkMuted">Max cost (USD)</span>
+                  <input type="text" data-sfield="subagentMaxCostUsd" value="${esc(d.subagentMaxCostUsd ?? '1.00')}" class="w-full rounded-lg border border-lineStrong bg-elevated px-2.5 py-1.5 font-mono text-xs text-ink focus:outline-none" />
+                </label>
+              </div>
               <div class="space-y-2 border-t border-line pt-3">
                 ${state.subagents.map((sa, i) => `
                   <div class="flex items-start justify-between gap-2 rounded-lg border border-line bg-elevated p-2.5">
                     <div class="min-w-0 flex-1">
                       <div class="flex flex-wrap items-center gap-1.5">
                         <span class="font-mono text-xs font-semibold text-ink">@${esc(sa.name)}</span>
-                        <span class="rounded bg-panel border border-line px-1.5 py-0.5 font-mono text-[10px] text-inkMuted">${esc(sa.model)}</span>
+                        <span class="rounded bg-panel border border-line px-1.5 py-0.5 font-mono text-[10px] text-inkMuted">${esc(sa.model || 'inherit')}</span>
+                        ${Array.isArray(sa.tools) && sa.tools.length
+                          ? `<span class="rounded border border-sky-500/30 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9.5px] text-sky-300" title="Tool allowlist">${esc(sa.tools.join(', '))}</span>`
+                          : '<span class="rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[9.5px] text-inkFaint">all tools</span>'}
                       </div>
                       <p class="mt-1 text-[11px] leading-snug text-inkMuted">${esc(sa.description)}</p>
                     </div>
@@ -2245,9 +2312,10 @@ async function sendPromptStream({
                 ${state.showAddSubagent ? `
                   <div class="space-y-2 rounded-lg border border-lineStrong bg-elevated p-3">
                     <div class="grid gap-2 sm:grid-cols-2">
-                      <input id="new-sa-name" type="text" placeholder="Tên (vd: reviewer)" class="rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
+                      <input id="new-sa-name" type="text" placeholder="Tên (vd: auditor)" class="rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
                       <input id="new-sa-model" type="text" placeholder="Model (vd: gpt-4o-mini)" class="rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
                     </div>
+                    <input id="new-sa-tools" type="text" placeholder="Tools allowlist (vd: glob, grep, file_editor, lsp — để trống = tất cả)" class="w-full rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 font-mono text-xs text-ink placeholder-inkFaint focus:outline-none" />
                     <input id="new-sa-desc" type="text" placeholder="Mô tả vai trò ngắn gọn" class="w-full rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 text-xs text-ink placeholder-inkFaint focus:outline-none" />
                     <textarea id="new-sa-prompt" rows="2" placeholder="System prompt cho subagent..." class="w-full resize-none rounded-lg border border-lineStrong bg-panel px-2.5 py-1.5 text-xs text-ink placeholder-inkFaint focus:outline-none"></textarea>
                     <div class="flex justify-end gap-2">
@@ -2849,20 +2917,48 @@ async function sendPromptStream({
               } else if (evType === 'agent.plan_created' && Array.isArray(p.plan)) {
                 s.plan = p.plan;
               } else if (evType === 'subagent.spawned' && p.id) {
-                if (!s.items.some((x) => x.id === p.id)) {
+                const existing = s.items.find((x) => x.id === p.id);
+                if (existing) {
+                  Object.assign(existing, {
+                    status: p.status || 'running',
+                    task: p.task || existing.task,
+                    model: p.model || existing.model,
+                    resumed: Boolean(p.resumed),
+                    open: true,
+                  });
+                  if (Array.isArray(p.steps)) existing.steps = p.steps;
+                } else {
                   s.items.push({
                     id: p.id,
+                    agentId: p.agentId || '',
                     kind: 'subagent',
                     name: p.name || 'subagent',
+                    model: p.model || '',
                     task: p.task || '',
+                    tools: Array.isArray(p.tools) ? p.tools : [],
+                    resumed: Boolean(p.resumed),
                     status: p.status || 'running',
+                    ms: p.ms || 0,
+                    tokens: p.tokens || 0,
+                    cost: p.cost || 0,
+                    summary: p.summary || '',
+                    open: true,
                     steps: Array.isArray(p.steps) ? p.steps : [],
                   });
+                }
+              } else if (evType === 'subagent.step' && p.id) {
+                const target = s.items.find((x) => x.id === p.id);
+                if (target && Array.isArray(p.steps)) {
+                  target.steps = p.steps;
                 }
               } else if (evType === 'subagent.finished' && p.id) {
                 const target = s.items.find((x) => x.id === p.id);
                 if (target) {
                   target.status = p.status || 'done';
+                  if (typeof p.ms === 'number') target.ms = p.ms;
+                  if (typeof p.tokens === 'number') target.tokens = p.tokens;
+                  if (typeof p.cost === 'number') target.cost = p.cost;
+                  if (typeof p.summary === 'string') target.summary = p.summary;
                   if (Array.isArray(p.steps)) target.steps = p.steps;
                 }
               } else if (evType === 'verification.completed') {
@@ -4250,10 +4346,12 @@ async function sendPromptStream({
         if (e.target.closest('#confirm-sa-btn')) {
           const name = ($('new-sa-name').value || '').trim().replace(/^@/, '');
           const model = ($('new-sa-model').value || '').trim() || state.model;
+          const rawTools = ($('new-sa-tools')?.value || '').trim();
+          const tools = rawTools ? rawTools.split(',').map((t) => t.trim()).filter(Boolean) : [];
           const desc = ($('new-sa-desc').value || '').trim() || 'Subagent chuyên biệt.';
           const prompt = ($('new-sa-prompt').value || '').trim();
           if (!name) { toast('Nhập tên subagent nhé'); return; }
-          state.subagents.push({ name, model, description: desc, prompt, enabled: true });
+          state.subagents.push({ name, model, tools, description: desc, prompt, enabled: true });
           state.showAddSubagent = false;
           renderSettingsBody();
           persistSettingsBundle(true);

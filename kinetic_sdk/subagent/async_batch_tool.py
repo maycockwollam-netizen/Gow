@@ -51,6 +51,7 @@ class AsyncDelegateBatchTool(Tool):
         max_consecutive_repeats: int = 3,
         llm_factory: Any | None = None,
         isolate_tools: bool = False,
+        timeout: float | None = None,
     ) -> None:
         if isinstance(subagents, Mapping):
             specs = dict(subagents)
@@ -72,10 +73,12 @@ class AsyncDelegateBatchTool(Tool):
         self._max_consecutive_repeats = max_consecutive_repeats
         self._llm_factory = llm_factory
         self._isolate_tools = isolate_tools
+        self._timeout = timeout
         self._parent: AsyncAgent | None = None
 
         catalogue = "\n".join(
             f"- {spec.name}: {spec.description or '(no description)'}"
+            + (f" [tools: {', '.join(spec.tools)}]" if spec.tools else "")
             for spec in sorted(self._specs.values(), key=lambda s: s.name)
         )
         self.description = (
@@ -113,6 +116,18 @@ class AsyncDelegateBatchTool(Tool):
     def bind(self, agent: "AsyncAgent") -> None:
         """Bind this tool to its owning agent."""
         self._parent = agent
+
+    def _clone_for(self, budget: SpawnBudget) -> "AsyncDelegateBatchTool":
+        """Unbound clone sharing the spec registry and charging *budget*."""
+        return AsyncDelegateBatchTool(
+            self._specs,
+            budget=budget,
+            max_concurrency=self._max_concurrency,
+            max_consecutive_repeats=self._max_consecutive_repeats,
+            llm_factory=self._llm_factory,
+            isolate_tools=self._isolate_tools,
+            timeout=self._timeout,
+        )
 
     def execute(self, **_: object) -> ToolResult:
         # Async-only tool (same convention as AsyncDelegateTool): the async
@@ -164,6 +179,7 @@ class AsyncDelegateBatchTool(Tool):
                 specs,
                 self.budget,
                 llm_factory=self._llm_factory,
+                timeout=self._timeout,
                 isolate_tools=self._isolate_tools,
             )
         except BudgetExceededError as exc:

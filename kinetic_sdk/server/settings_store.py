@@ -50,6 +50,9 @@ DEFAULT_SETTINGS_BUNDLE: dict[str, Any] = {
         "maxVerificationRetries": 2,
         "maxIterations": 20,
         "maxBudgetUsd": "2.00",
+        "subagentTimeoutSeconds": 120,
+        "subagentMaxToolCalls": 60,
+        "subagentMaxCostUsd": "1.00",
         "runtimeMode": "local",
         "worktreeBase": "main",
         "worktreePrefix": "gow/",
@@ -61,21 +64,45 @@ DEFAULT_SETTINGS_BUNDLE: dict[str, Any] = {
         {
             "name": "researcher",
             "model": "gemini-2.5-flash",
-            "description": "Phân tích, tổng hợp thông tin chi tiết và lập kế hoạch.",
+            "description": "Phân tích, tổng hợp thông tin chi tiết và lập kế hoạch (read-only).",
             "prompt": (
-                "Bạn là subagent chuyên phân tích và tổng hợp. "
-                "Trả lời ngắn gọn, có cấu trúc."
+                "Bạn là subagent chuyên phân tích và tổng hợp (chỉ đọc). "
+                "Trả lời ngắn gọn, có cấu trúc, dẫn chứng file/dòng chính xác."
             ),
+            "tools": ["glob", "grep", "file_editor", "lsp", "web_fetch"],
             "enabled": True,
         },
         {
             "name": "coder",
             "model": "claude-3.7-sonnet",
-            "description": "Viết code, sửa lỗi và giải thích kỹ thuật.",
+            "description": "Viết code, sửa lỗi và áp dụng patch sạch.",
             "prompt": (
                 "Bạn là subagent chuyên lập trình. "
-                "Đưa ra code sạch và chạy được."
+                "Đưa ra code sạch, chạy được, giữ nguyên phong cách của repo."
             ),
+            "tools": ["glob", "grep", "file_editor", "apply_patch", "lsp", "run_shell", "git"],
+            "enabled": True,
+        },
+        {
+            "name": "reviewer",
+            "model": "gpt-4o",
+            "description": "Rà soát diff, tìm bug, lỗ hổng bảo mật và đề xuất sửa (read-only).",
+            "prompt": (
+                "Bạn là subagent code reviewer khắt khe. "
+                "Chỉ ra bug thực tế, edge case, vấn đề bảo mật theo mức độ nghiêm trọng."
+            ),
+            "tools": ["glob", "grep", "file_editor", "lsp", "git"],
+            "enabled": True,
+        },
+        {
+            "name": "tester",
+            "model": "gpt-4o-mini",
+            "description": "Viết test, chạy pytest/ruff và kiểm tra giao diện bằng browser_verify.",
+            "prompt": (
+                "Bạn là subagent QA/Tester. "
+                "Viết test tái hiện lỗi, chạy lệnh kiểm thử và xác minh kết quả."
+            ),
+            "tools": ["glob", "grep", "file_editor", "run_shell", "browser_verify", "lsp"],
             "enabled": True,
         },
     ],

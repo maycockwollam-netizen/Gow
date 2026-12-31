@@ -86,6 +86,8 @@ from kinetic_sdk.subagent import (
     AsyncDelegateTool,
     SpawnBudget,
     SubagentSpec,
+    async_agent_id_for,
+    load_subagent_specs,
 )
 from kinetic_sdk.terminal import TerminalTool
 from kinetic_sdk.testing import MockLLMClient, text_response, tool_response
@@ -1322,24 +1324,38 @@ class SessionManager:
 
         settings = raw_bundle["settings"]
         if settings.get("subagentsEnabled", True):
-            specs = [
-                SubagentSpec(
-                    name=sa["name"],
-                    description=sa.get("description") or f"Subagent {sa['name']}",
-                    system_prompt=sa.get("prompt") or f"You are {sa['name']}.",
-                    model=str(sa.get("model") or "").strip() or None,
-                )
-                for sa in raw_bundle.get("subagents", [])
-                if sa.get("enabled", True) and sa.get("name")
-            ]
+            specs = self._load_subagent_specs(raw_bundle, ws_root_path)
             if specs:
-                spawn_budget = SpawnBudget(max_total_tool_calls=60)
+                max_calls = max(5, int(settings.get("subagentMaxToolCalls") or 60))
+                max_cost: float | None = None
+                raw_sa_cost = str(settings.get("subagentMaxCostUsd") or "").strip()
+                if raw_sa_cost:
+                    try:
+                        parsed_cost = float(raw_sa_cost)
+                        if parsed_cost > 0:
+                            max_cost = parsed_cost
+                    except ValueError:
+                        pass
+                sa_timeout: float | None = None
+                raw_sa_timeout = settings.get("subagentTimeoutSeconds")
+                if raw_sa_timeout is not None and str(raw_sa_timeout).strip():
+                    try:
+                        parsed_to = float(raw_sa_timeout)
+                        if parsed_to > 0:
+                            sa_timeout = parsed_to
+                    except (TypeError, ValueError):
+                        pass
+                spawn_budget = SpawnBudget(
+                    max_total_tool_calls=max_calls,
+                    max_total_cost_usd=max_cost,
+                )
                 sub_factory = self._build_subagent_llm_factory(is_demo=is_demo)
                 tools.append(
                     AsyncDelegateTool(
                         subagents=specs,
                         budget=spawn_budget,
                         llm_factory=sub_factory,
+                        timeout=sa_timeout,
                     )
                 )
                 tools.append(
@@ -1347,6 +1363,7 @@ class SessionManager:
                         subagents=specs,
                         budget=spawn_budget,
                         llm_factory=sub_factory,
+                        timeout=sa_timeout,
                     )
                 )
 
@@ -1354,6 +1371,78 @@ class SessionManager:
             tools.extend(extra_tools)
 
         return tools, {t.name for t in tools}
+
+    @staticmethod
+    def _parse_tools_allowlist(raw_tools: Any) -> tuple[str, ...]:
+        if isinstance(raw_tools, str):
+            return tuple(t.strip() for t in raw_tools.split(",") if t.strip())
+        if isinstance(raw_tools, (list, tuple, set)):
+            return tuple(str(t).strip() for t in raw_tools if str(t).strip())
+        return ()
+
+    def _load_subagent_specs(
+        self, raw_bundle: dict[str, Any], workspace_root: Path
+    ) -> list[SubagentSpec]:
+        """Merge Settings subagents with ``.gow/agents/*.md`` repo profiles."""
+        by_name: dict[str, SubagentSpec] = {}
+        agents_dir = workspace_root / ".gow" / "agents"
+        if agents_dir.is_dir():
+            try:
+                for name, spec in load_subagent_specs(agents_dir).items():
+                    by_name[name] = spec
+            except Exception as exc:  # noqa: BLE001 - best-effort repo agent load
+                logger.warning("Failed to load .gow/agents profiles: %s", exc)
+        for sa in raw_bundle.get("subagents", []):
+            if not isinstance(sa, dict) or not sa.get("name"):
+                continue
+            name = str(sa["name"]).strip()
+            if not sa.get("enabled", True):
+                by_name.pop(name, None)
+                continue
+            try:
+                by_name[name] = SubagentSpec(
+                    name=name,
+                    description=str(sa.get("description") or f"Subagent {name}"),
+                    system_prompt=str(sa.get("prompt") or f"You are {name}."),
+                    model=str(sa.get("model") or "").strip() or None,
+                    tools=self._parse_tools_allowlist(sa.get("tools")),
+                )
+            except Exception as exc:  # noqa: BLE001 - skip malformed user entry
+                logger.warning("Skipping invalid subagent %r: %s", name, exc)
+        return list(by_name.values())
+
+    def list_subagent_profiles(self) -> list[dict[str, Any]]:
+        """Return merged subagent profiles (settings + ``.gow/agents/*.md``) for UI/API."""
+        raw_bundle = self.settings_store.get_raw()
+        repo_names: set[str] = set()
+        agents_dir = self.config.workspace_root / ".gow" / "agents"
+        if agents_dir.is_dir():
+            try:
+                repo_names = set(load_subagent_specs(agents_dir).keys())
+            except Exception:  # noqa: BLE001
+                repo_names = set()
+        settings_names = {
+            str(sa.get("name") or "").strip()
+            for sa in raw_bundle.get("subagents", [])
+            if isinstance(sa, dict)
+        }
+        specs = self._load_subagent_specs(raw_bundle, self.config.workspace_root)
+        return [
+            {
+                "name": sp.name,
+                "model": sp.model or "",
+                "description": sp.description,
+                "prompt": sp.system_prompt,
+                "tools": list(sp.tools),
+                "source": (
+                    "repo"
+                    if sp.name in repo_names and sp.name not in settings_names
+                    else "settings"
+                ),
+                "enabled": True,
+            }
+            for sp in specs
+        ]
 
     def _build_system_prompt(
         self,
@@ -1762,7 +1851,10 @@ class SessionManager:
             )
         tool_items_by_name: dict[str, list[dict[str, Any]]] = {}
         last_delegate_task: list[str] = [""]
-        running_subagents: list[dict[str, Any]] = []
+        root_agent_id_holder: list[str] = [""]
+        run_id_to_agent_id: dict[str, str] = {}
+        subagent_items_by_id: dict[str, dict[str, Any]] = {}
+        child_tool_started: dict[tuple[str, str], float] = {}
         bg_notify_tasks: list[asyncio.Task[Any]] = []
         assistant_item: dict[str, Any] = {
             "id": _uid("a"),
@@ -1796,15 +1888,41 @@ class SessionManager:
 
             bg_notify_tasks.append(loop.create_task(_send()))
 
+        def _child_agent_id_for_hook(context: HookContext) -> str | None:
+            rid = context.run_id or ""
+            aid = run_id_to_agent_id.get(rid)
+            if aid and root_agent_id_holder[0] and aid != root_agent_id_holder[0]:
+                return aid
+            return None
+
         def before_tool_hook(context: HookContext) -> HookResult:
             tname = context.tool_name or "tool"
             tinput = dict(context.tool_input or {})
+            verb, target = _tool_verb_and_target(tname, tinput)
+
+            child_aid = _child_agent_id_for_hook(context)
+            if child_aid is not None and child_aid in subagent_items_by_id:
+                sa_item = subagent_items_by_id[child_aid]
+                step_line = f"{verb} {target}".strip()[:140]
+                sa_item["steps"].append(f"⋯ {step_line}")
+                if len(sa_item["steps"]) > 40:
+                    sa_item["steps"] = sa_item["steps"][-40:]
+                child_tool_started[(child_aid, tname)] = time.perf_counter()
+                push(
+                    "subagent.step",
+                    {
+                        "id": sa_item["id"],
+                        "agentId": child_aid,
+                        "steps": list(sa_item["steps"]),
+                    },
+                )
+                return HookResult(should_continue=True)
+
             if tname == "delegate":
                 last_delegate_task[0] = str(tinput.get("task_prompt") or "")[:120]
             elif tname == "delegate_batch":
                 tasks_val = tinput.get("tasks") or []
                 last_delegate_task[0] = f"{len(tasks_val)} parallel tasks"
-            verb, target = _tool_verb_and_target(tname, tinput)
             item = {
                 "id": _uid("t"),
                 "kind": "tool",
@@ -1835,8 +1953,6 @@ class SessionManager:
         def after_tool_hook(context: HookContext) -> HookResult:
             tname = context.tool_name or "tool"
             res = context.tool_result
-            stack = tool_items_by_name.get(tname) or []
-            item = stack.pop(0) if stack else None
             output_text = ""
             is_err = False
             ms = 0
@@ -1848,6 +1964,30 @@ class SessionManager:
                 is_err = res.is_error
                 if res.duration_seconds is not None:
                     ms = max(1, int(res.duration_seconds * 1000))
+
+            child_aid = _child_agent_id_for_hook(context)
+            if child_aid is not None and child_aid in subagent_items_by_id:
+                sa_item = subagent_items_by_id[child_aid]
+                t0 = child_tool_started.pop((child_aid, tname), None)
+                if not ms and t0 is not None:
+                    ms = max(1, int((time.perf_counter() - t0) * 1000))
+                mark = "✗" if is_err else "✓"
+                if sa_item["steps"] and sa_item["steps"][-1].startswith("⋯ "):
+                    sa_item["steps"][-1] = f"{mark} {sa_item['steps'][-1][2:]} ({ms}ms)"
+                else:
+                    sa_item["steps"].append(f"{mark} {tname} ({ms}ms)")
+                push(
+                    "subagent.step",
+                    {
+                        "id": sa_item["id"],
+                        "agentId": child_aid,
+                        "steps": list(sa_item["steps"]),
+                    },
+                )
+                return HookResult(should_continue=True)
+
+            stack = tool_items_by_name.get(tname) or []
+            item = stack.pop(0) if stack else None
             if item is not None:
                 if not ms and "startedAt" in item:
                     ms = max(1, int((time.perf_counter() - float(item["startedAt"])) * 1000))
@@ -1934,21 +2074,6 @@ class SessionManager:
                 if diagnostics_list:
                     ev_payload["diagnostics"] = diagnostics_list
                 push("tool.finished", ev_payload)
-            if tname in ("delegate", "delegate_batch") and running_subagents:
-                summary_line = output_text.splitlines()[0][:140] if output_text.strip() else ""
-                while running_subagents:
-                    sa_item = running_subagents.pop(0)
-                    sa_item["status"] = "error" if is_err else "done"
-                    if summary_line:
-                        sa_item["steps"].append(summary_line)
-                    push(
-                        "subagent.finished",
-                        {
-                            "id": sa_item["id"],
-                            "status": sa_item["status"],
-                            "steps": list(sa_item["steps"]),
-                        },
-                    )
             return HookResult(should_continue=True)
 
         async def permission_hook(ctx: HookContext) -> HookResult:
@@ -2045,17 +2170,28 @@ class SessionManager:
 
         def on_bus_event(ev: Event) -> None:
             nonlocal assistant_added
+            ev_run_id = str(ev.payload.get("run_id") or "")
+            ev_agent_id = str(ev.payload.get("agent_id") or "")
+            if ev_run_id and ev_agent_id:
+                run_id_to_agent_id[ev_run_id] = ev_agent_id
+            is_child_event = bool(
+                ev_agent_id and root_agent_id_holder[0] and ev_agent_id != root_agent_id_holder[0]
+            )
+
             if ev.type == "agent.turn_started":
-                rec.iterations += 1
-                push(
-                    "agent.turn_started",
-                    {
-                        "iteration": rec.iterations,
-                        "maxIterations": rec.max_iterations,
-                        "mode": ev.payload.get("mode", effective_mode),
-                    },
-                )
+                if not is_child_event:
+                    rec.iterations += 1
+                    push(
+                        "agent.turn_started",
+                        {
+                            "iteration": rec.iterations,
+                            "maxIterations": rec.max_iterations,
+                            "mode": ev.payload.get("mode", effective_mode),
+                        },
+                    )
             elif ev.type == "agent.text_delta":
+                if is_child_event:
+                    return
                 delta = str(ev.payload.get("delta") or "")
                 if delta:
                     if not assistant_added:
@@ -2064,6 +2200,8 @@ class SessionManager:
                     assistant_item["text"] += delta
                     push("agent.text_delta", {"id": assistant_item["id"], "delta": delta})
             elif ev.type == "agent.reasoning_trace":
+                if is_child_event:
+                    return
                 text = str(ev.payload.get("text") or "").strip()
                 if text:
                     thought_item: dict[str, Any] = {
@@ -2103,17 +2241,71 @@ class SessionManager:
             elif ev.type == "subagent.spawned":
                 spec_name = str(ev.payload.get("spec_name") or "subagent")
                 agent_id = str(ev.payload.get("agent_id") or _uid("sa"))
-                sa_item: dict[str, Any] = {
-                    "id": f"sa_{agent_id[:10]}",
-                    "kind": "subagent",
-                    "name": spec_name,
-                    "task": last_delegate_task[0] or prompt[:80],
-                    "status": "running",
-                    "steps": [f"Spawned @{spec_name} ({agent_id[:8]})"],
-                }
-                rec.items.append(sa_item)
-                running_subagents.append(sa_item)
+                sa_model = str(ev.payload.get("model") or "")
+                sa_task = str(ev.payload.get("task_preview") or last_delegate_task[0] or prompt[:80])
+                sa_tools = list(ev.payload.get("tools") or [])
+                sa_resumed = bool(ev.payload.get("resumed", False))
+                existing = subagent_items_by_id.get(agent_id)
+                if existing is not None:
+                    existing["status"] = "running"
+                    existing["resumed"] = True
+                    existing["task"] = sa_task
+                    existing["steps"].append(f"Resumed @{spec_name}: {sa_task[:90]}")
+                    sa_item = existing
+                else:
+                    sa_item = {
+                        "id": f"sa_{agent_id[:10]}",
+                        "agentId": agent_id,
+                        "kind": "subagent",
+                        "name": spec_name,
+                        "model": sa_model,
+                        "task": sa_task,
+                        "tools": sa_tools,
+                        "resumed": sa_resumed,
+                        "status": "running",
+                        "ms": 0,
+                        "tokens": 0,
+                        "cost": 0.0,
+                        "summary": "",
+                        "open": True,
+                        "steps": [
+                            f"{'Resumed' if sa_resumed else 'Spawned'} @{spec_name} ({agent_id[:8]})"
+                        ],
+                    }
+                    rec.items.append(sa_item)
+                    subagent_items_by_id[agent_id] = sa_item
                 push("subagent.spawned", sa_item)
+            elif ev.type == "subagent.finished":
+                agent_id = str(ev.payload.get("agent_id") or "")
+                fin_item = subagent_items_by_id.get(agent_id)
+                if fin_item is not None:
+                    sa_status = str(ev.payload.get("status") or "done")
+                    fin_item["status"] = sa_status
+                    fin_item["ms"] = int(ev.payload.get("duration_ms") or 0)
+                    fin_item["tokens"] = int(ev.payload.get("tokens") or 0)
+                    fin_item["cost"] = float(ev.payload.get("cost_usd") or 0.0)
+                    sa_summary = str(ev.payload.get("summary") or "")
+                    sa_err = ev.payload.get("error")
+                    if sa_summary:
+                        fin_item["summary"] = sa_summary
+                    if sa_err:
+                        fin_item["steps"].append(f"✗ {str(sa_err)[:140]}")
+                    elif sa_summary:
+                        first_line = sa_summary.splitlines()[0][:140]
+                        fin_item["steps"].append(f"✓ {first_line}")
+                    push(
+                        "subagent.finished",
+                        {
+                            "id": fin_item["id"],
+                            "agentId": agent_id,
+                            "status": fin_item["status"],
+                            "ms": fin_item["ms"],
+                            "tokens": fin_item["tokens"],
+                            "cost": fin_item["cost"],
+                            "summary": fin_item["summary"],
+                            "steps": list(fin_item["steps"]),
+                        },
+                    )
             elif ev.type == "agent.plan_created":
                 steps = [
                     {"label": str(st), "status": "todo"}
@@ -2123,7 +2315,8 @@ class SessionManager:
                     rec.plan = steps
                     push("agent.plan_created", {"plan": steps})
             elif ev.type in ("agent.cancelled", "agent.budget_exceeded", "agent.error"):
-                push(ev.type, dict(ev.payload))
+                if not is_child_event:
+                    push(ev.type, dict(ev.payload))
 
         event_bus.subscribe("*", on_bus_event)
 
@@ -2155,6 +2348,7 @@ class SessionManager:
             max_verification_retries=int(settings.get("maxVerificationRetries") or 2),
             session_id=session_id,
         )
+        root_agent_id_holder[0] = async_agent_id_for(agent)
         for tool in tools:
             if isinstance(tool, (AsyncDelegateTool, AsyncDelegateBatchTool)):
                 tool.bind(agent)

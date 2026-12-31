@@ -302,12 +302,41 @@
         }
 
         if (it.kind === 'subagent') {
-          return `<div class="ml-1.5 border-l border-lineStrong pl-3 py-0.5 space-y-1">
-            <div class="flex items-center justify-between text-xs gap-2">
-              <span class="font-mono text-neutral-200 truncate">@${esc(it.name)} <span class="text-inkFaint font-sans">· ${esc(it.task)}</span></span>
-              <span class="font-mono text-[10.5px] text-inkFaint shrink-0">${esc(it.status)}</span>
-            </div>
-            <div class="space-y-0.5 text-xs text-inkMuted">${it.steps.map((st) => `<div>— ${esc(st)}</div>`).join('')}</div>
+          const isRunning = it.status === 'running';
+          const isBad = ['error', 'timed_out', 'cancelled', 'budget_exceeded', 'repetition_limit'].includes(String(it.status || ''));
+          const dot = isRunning
+            ? '<span class="h-1.5 w-1.5 rounded-full bg-amber-400 pulse-dot shrink-0"></span>'
+            : isBad
+            ? '<span class="h-1.5 w-1.5 rounded-full bg-rose-400 shrink-0"></span>'
+            : '<span class="h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0"></span>';
+          const isOpen = it.open !== false;
+          const metaParts = [];
+          if (it.ms) metaParts.push(`${it.ms}ms`);
+          if (it.tokens) metaParts.push(`${Number(it.tokens).toLocaleString()} tok`);
+          if (it.cost) metaParts.push(`$${Number(it.cost).toFixed(4)}`);
+          return `<div class="rounded-xl border border-line bg-elevated/70 px-3 py-2 space-y-1.5">
+            <button type="button" data-toggle="${esc(it.id)}" data-open="${isOpen ? 'true' : 'false'}" class="row-trigger flex w-full items-center justify-between gap-2 text-left text-xs">
+              <div class="flex items-center gap-2 min-w-0">
+                ${dot}
+                <span class="font-mono font-semibold text-neutral-100 shrink-0">@${esc(it.name)}</span>
+                ${it.model ? `<span class="rounded border border-line bg-panel px-1.5 py-0.5 font-mono text-[9.5px] text-inkMuted shrink-0">${esc(it.model)}</span>` : ''}
+                ${it.resumed ? '<span class="rounded border border-sky-500/40 bg-sky-500/10 px-1.5 py-0.5 font-mono text-[9.5px] text-sky-300 shrink-0">resumed</span>' : ''}
+                <span class="text-inkMuted truncate">${esc(it.task || '')}</span>
+              </div>
+              <div class="flex items-center gap-2 shrink-0 font-mono text-[10px]">
+                ${metaParts.length ? `<span class="text-inkFaint hidden sm:inline">${esc(metaParts.join(' · '))}</span>` : ''}
+                <span class="${isRunning ? 'text-amber-300' : isBad ? 'text-rose-300' : 'text-emerald-300'}">${esc(it.status || 'running')}</span>
+                <i data-lucide="${isOpen ? 'chevron-down' : 'chevron-right'}" class="row-chevron h-3.5 w-3.5 text-inkFaint"></i>
+              </div>
+            </button>
+            ${
+              isOpen
+                ? `<div class="ml-1.5 border-l border-lineStrong pl-3 space-y-1 text-[11.5px] font-mono text-inkMuted">
+                    ${Array.isArray(it.tools) && it.tools.length ? `<div class="text-[10px] text-inkFaint">tools: ${esc(it.tools.join(', '))}</div>` : ''}
+                    ${(it.steps || []).map((st) => `<div class="truncate">${esc(st)}</div>`).join('')}
+                  </div>`
+                : ''
+            }
           </div>`;
         }
 

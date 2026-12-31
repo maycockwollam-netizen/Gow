@@ -683,6 +683,11 @@ class AsyncAgent(AgentLoopCommon):
         """
         self._cancel_event.set()
         self._pause_event.set()
+        for child in list(getattr(self, "_active_subagents", ())):
+            try:
+                child.cancel()
+            except Exception:  # noqa: BLE001 - best-effort child cancellation
+                pass
 
     def pause(self) -> None:
         """Pause an in-flight run at its next replay-valid boundary."""
@@ -1789,6 +1794,10 @@ class AsyncAgent(AgentLoopCommon):
             return
         if self._run_id is not None:
             payload = {**payload, "run_id": self._run_id}
+        if "agent_id" not in payload:
+            from kinetic_sdk.agent.identity import async_agent_id_for
+
+            payload = {**payload, "agent_id": async_agent_id_for(self)}
         # Cross-module task correlation (M5): while a task plan is active every
         # event carries its stable task_id so observability can group by task.
         if self.task_plan is not None and "task_id" not in payload:
